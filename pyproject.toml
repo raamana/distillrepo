@@ -42,6 +42,7 @@ dependencies = [
 
 [project.optional-dependencies]
 analysis = ["jedi", "radon", "vulture"]
+review = ["ruff", "basedpyright"]
 
 [project.scripts]
 distillrepo = "distillrepo.cli:main"

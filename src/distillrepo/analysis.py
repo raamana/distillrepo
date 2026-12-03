@@ -22,6 +22,8 @@ def analyze_files(paths: list[Path], config: Config) -> dict[str, FileInfo]:
             if module is not None:
                 normalized.add(module)
         file_info.imports = sorted(normalized)
+    assign_cross_file_references(files)
+    assign_override_notes(files)
     return files
 
 
@@ -50,6 +52,7 @@ def _analyze_file(path: Path, config: Config) -> FileInfo:
         return file_info
 
     file_info.module_docstring = ast.get_docstring(tree)
+    file_info.referenced_names = referenced_names(tree)
     visitor = ModuleAnalyzer(file_info)
     visitor.visit(tree)
     compute_basic_metrics(file_info)
@@ -83,8 +86,10 @@ class ModuleAnalyzer(ast.NodeVisitor):
                 self.file_info.imports.append(symbol_target)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        qualified = ".".join([*self.class_stack, node.name])
         self.file_info.classes.append(node.name)
         self.file_info.class_bases[node.name] = [safe_unparse(base) for base in node.bases]
+        self.file_info.class_spans[qualified] = (node.lineno, getattr(node, "end_lineno", node.lineno) or node.lineno)
         self.class_stack.append(node.name)
         for child in node.body:
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -122,6 +127,7 @@ class ModuleAnalyzer(ast.NodeVisitor):
         function.call_sites = collector.calls
         function.raw_calls = [call.raw_name for call in collector.calls]
         function.cyclomatic_complexity = estimate_complexity(node)
+        _attach_function_facts(function, node)
         self.file_info.functions[qualified_name] = function
 
 
@@ -306,3 +312,246 @@ def estimate_tokens(text: str) -> int:
     if not text:
         return 0
     return max(1, len(text) // 4)
+
+
+LONG_FUNCTION_LINES = 40
+_DYNAMIC_NAMES = {"eval", "exec", "getattr", "setattr", "hasattr", "__import__", "import_module"}
+
+
+def referenced_names(tree: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            names.add(node.id)
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            names.add(node.attr)
+    return names
+
+
+def assign_cross_file_references(files: dict[str, FileInfo]) -> None:
+    """Count other files that mention a definition's name, at most once per file."""
+    owners: dict[str, list[tuple[str, str, str]]] = {}
+    for module_path, file_info in files.items():
+        for function in file_info.functions.values():
+            owners.setdefault(function.name, []).append((module_path, "func", function.qualified_name))
+        for qualified in file_info.class_spans:
+            owners.setdefault(qualified.split(".")[-1], []).append((module_path, "class", qualified))
+    counts: dict[tuple[str, str, str], int] = {}
+    for module_path, file_info in files.items():
+        for name in file_info.referenced_names:
+            for owner, kind, key in owners.get(name, []):
+                if owner == module_path:
+                    continue
+                counts[(owner, kind, key)] = counts.get((owner, kind, key), 0) + 1
+    for module_path, file_info in files.items():
+        for function in file_info.functions.values():
+            function.cross_file_refs = counts.get((module_path, "func", function.qualified_name), 0)
+        for qualified in file_info.class_spans:
+            file_info.class_ref_counts[qualified] = counts.get((module_path, "class", qualified), 0)
+
+
+def assign_override_notes(files: dict[str, FileInfo]) -> None:
+    """Mark methods that share a name with a method on a same-named base class."""
+    methods_by_class: dict[str, list[tuple[str, str, int, int, set[str]]]] = {}
+    for module_path, file_info in files.items():
+        for qualified, (start, end) in file_info.class_spans.items():
+            simple = qualified.split(".")[-1]
+            method_names = {function.name for function in file_info.functions.values() if function.class_name == simple}
+            methods_by_class.setdefault(simple, []).append((module_path, qualified, start, end, method_names))
+    for file_info in files.values():
+        for qualified in file_info.class_spans:
+            simple = qualified.split(".")[-1]
+            for base_expr in file_info.class_bases.get(simple, []):
+                base_name = _base_simple_name(base_expr)
+                if not base_name or base_name == simple:
+                    continue
+                for owner_module, owner_qualified, start, end, method_names in methods_by_class.get(base_name, []):
+                    if owner_module == file_info.module_path and owner_qualified == qualified:
+                        continue
+                    for function in file_info.functions.values():
+                        if function.class_name != simple or function.name not in method_names:
+                            continue
+                        note = f"{owner_module}:{owner_qualified}.{function.name} L{start}-{end}"
+                        if note not in function.overrides:
+                            function.overrides.append(note)
+
+
+def _base_simple_name(expression: str) -> str:
+    stripped = expression.split("[", 1)[0].split("(", 1)[0].strip()
+    return stripped.split(".")[-1]
+
+
+def _attach_function_facts(function: FunctionInfo, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+    collector = _FunctionFactCollector()
+    for child in node.body:
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        collector.visit(child)
+    function.raises = collector.raises
+    function.handlers = collector.handlers
+    function.dynamic_uses = collector.dynamic_uses
+    function.declared_globals = collector.declared_globals
+    function.declared_nonlocals = collector.declared_nonlocals
+    if (function.end_lineno - function.lineno + 1) >= LONG_FUNCTION_LINES:
+        function.branches = collector.branches
+        function.unread_notes = _unread_branch_notes(node)
+
+
+class _FunctionFactCollector(ast.NodeVisitor):
+    def __init__(self) -> None:
+        self.raises: list[str] = []
+        self.handlers: list[str] = []
+        self.dynamic_uses: list[str] = []
+        self.declared_globals: list[str] = []
+        self.declared_nonlocals: list[str] = []
+        self.branches: list[tuple[int, str, str]] = []
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        return
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        return
+
+    def visit_Raise(self, node: ast.Raise) -> None:
+        if node.exc is None:
+            label = "bare"
+        elif isinstance(node.exc, ast.Call):
+            label = safe_unparse(node.exc.func) or "raise"
+        else:
+            label = safe_unparse(node.exc) or "raise"
+        if label not in self.raises:
+            self.raises.append(label)
+        self.generic_visit(node)
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        label = safe_unparse(node.type) if node.type is not None else "bare"
+        if label not in self.handlers:
+            self.handlers.append(label)
+        self.generic_visit(node)
+
+    def visit_Global(self, node: ast.Global) -> None:
+        for name in node.names:
+            if name not in self.declared_globals:
+                self.declared_globals.append(name)
+
+    def visit_Nonlocal(self, node: ast.Nonlocal) -> None:
+        for name in node.names:
+            if name not in self.declared_nonlocals:
+                self.declared_nonlocals.append(name)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        label = call_name(node.func)
+        root = label.split(".", 1)[-1]
+        if root in _DYNAMIC_NAMES or label.startswith("importlib"):
+            if label not in self.dynamic_uses:
+                self.dynamic_uses.append(label)
+        self.generic_visit(node)
+
+    def visit_If(self, node: ast.If) -> None:
+        self._walk_if(node, "if")
+
+    def visit_Match(self, node: ast.Match) -> None:
+        for case in node.cases:
+            pattern = safe_unparse(case.pattern)
+            if pattern and pattern not in {item[2] for item in self.branches}:
+                self.branches.append((case.pattern.lineno, "case", pattern))
+            for stmt in case.body:
+                self.visit(stmt)
+
+    def _walk_if(self, node: ast.If, kind: str) -> None:
+        test = safe_unparse(node.test)
+        self.branches.append((node.lineno, kind, test))
+        for stmt in node.body:
+            self.visit(stmt)
+        if len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If):
+            self._walk_if(node.orelse[0], "elif")
+            return
+        if node.orelse:
+            self.branches.append((node.orelse[0].lineno, "else", ""))
+            for stmt in node.orelse:
+                self.visit(stmt)
+
+
+def _unread_branch_notes(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+    assigned = _parameter_names(node)
+    notes: list[str] = []
+    _collect_unread(node.body, assigned, notes)
+    return notes
+
+
+def _parameter_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    names = {arg.arg for arg in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]}
+    if node.args.vararg is not None:
+        names.add(node.args.vararg.arg)
+    if node.args.kwarg is not None:
+        names.add(node.args.kwarg.arg)
+    names.discard("self")
+    names.discard("cls")
+    return names
+
+
+def _collect_unread(statements: list[ast.stmt], assigned: set[str], notes: list[str]) -> None:
+    for stmt in statements:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(stmt, ast.If):
+            _note_if_unread(stmt, assigned, notes)
+        for child in ast.iter_child_nodes(stmt):
+            if isinstance(child, ast.stmt):
+                _collect_unread([child], assigned, notes)
+        assigned.update(_assigned_names(stmt))
+
+
+def _note_if_unread(node: ast.If, assigned: set[str], notes: list[str]) -> None:
+    branches: list[tuple[int, str, set[str]]] = []
+    current = node
+    kind = "if"
+    while True:
+        branches.append((current.lineno, kind, _loaded_names(current.body) | _loaded_in(current.test)))
+        if len(current.orelse) == 1 and isinstance(current.orelse[0], ast.If):
+            current = current.orelse[0]
+            kind = "elif"
+            continue
+        if current.orelse:
+            branches.append((current.orelse[0].lineno, "else", _loaded_names(current.orelse)))
+        break
+    if not branches:
+        return
+    used_somewhere = set.union(*(names for _, _, names in branches)) & assigned
+    for lineno, kind, names in branches:
+        for name in sorted(used_somewhere - names):
+            note = f"{name} unread on the {kind} at L{lineno}"
+            if note not in notes:
+                notes.append(note)
+
+
+def _loaded_names(statements: list[ast.stmt]) -> set[str]:
+    names: set[str] = set()
+    for stmt in statements:
+        names.update(_loaded_in(stmt))
+    return names
+
+
+def _loaded_in(node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
+            names.add(child.id)
+    return names
+
+
+def _assigned_names(node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    targets: list[ast.AST] = []
+    if isinstance(node, ast.Assign):
+        targets.extend(node.targets)
+    elif isinstance(node, ast.AnnAssign) and node.target is not None:
+        targets.append(node.target)
+    elif isinstance(node, ast.AugAssign):
+        targets.append(node.target)
+    elif isinstance(node, (ast.For, ast.AsyncFor)):
+        targets.append(node.target)
+    for target in targets:
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+    return names

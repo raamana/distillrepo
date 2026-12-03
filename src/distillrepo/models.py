@@ -42,6 +42,26 @@ class FunctionInfo:
     cyclomatic_complexity: int = 1
     hotspot_score: float = 0.0
     signature_text: str | None = None
+    raises: list[str] = field(default_factory=list)
+    handlers: list[str] = field(default_factory=list)
+    dynamic_uses: list[str] = field(default_factory=list)
+    declared_globals: list[str] = field(default_factory=list)
+    declared_nonlocals: list[str] = field(default_factory=list)
+    branches: list[tuple[int, str, str]] = field(default_factory=list)
+    unread_notes: list[str] = field(default_factory=list)
+    overrides: list[str] = field(default_factory=list)
+    cross_file_refs: int = 0
+
+
+@dataclass(slots=True)
+class Finding:
+    path: str
+    line: int
+    symbol: str
+    analyzer: str
+    rule: str
+    text: str
+    evidence: str
 
 
 @dataclass(slots=True)
@@ -88,6 +108,10 @@ class FileInfo:
     estimated_tokens: int = 0
     why_important: list[str] = field(default_factory=list)
     parse_error: str | None = None
+    referenced_names: set[str] = field(default_factory=set)
+    class_spans: dict[str, tuple[int, int]] = field(default_factory=dict)
+    class_ref_counts: dict[str, int] = field(default_factory=dict)
+    findings: list[Finding] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -140,6 +164,8 @@ class Config:
     output_format: str = "py"
     header_strip_pattern: str = r"^\s*#\s*=+\s*FILE:.*$"
     analysis_kind: str = "application"
+    use_ruff: bool = False
+    use_pyright: bool = False
 
 
 @dataclass(slots=True)
@@ -164,6 +190,7 @@ class AnalysisResult:
     original_tokens: int = 0
     bundle_tokens: int = 0
     unused_candidates: list[UnusedCandidate] = field(default_factory=list)
+    semantic_note: str = ""
     source_selection: str = "python discovery"
     supplemental_files: list[SupplementalFile] = field(default_factory=list)
     supplemental_skipped: list[str] = field(default_factory=list)

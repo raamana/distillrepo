@@ -118,6 +118,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable Vulture-based unused-code candidate detection.",
     )
     parser.add_argument(
+        "--ruff",
+        action="store_true",
+        help="Add Ruff findings (F, B, S, BLE, selected TRY, ASYNC) to every review bundle except plain_concat.",
+    )
+    parser.add_argument(
+        "--pyright",
+        action="store_true",
+        help="Add basedpyright or pyright diagnostics. Reference counts stay name-based.",
+    )
+    parser.add_argument(
         "--exclude-unreachable",
         action="store_true",
         help="Force exclusion of modules not reached from the inferred root set, including in full and concat-style modes.",
@@ -226,6 +236,8 @@ def main() -> int:
             ),
             output_format="txt" if pack_mode else "py",
             analysis_kind=analysis_kind,
+            use_ruff=args.ruff,
+            use_pyright=args.pyright,
         )
         outputs = write_outputs(config)
     except ValueError as exc:

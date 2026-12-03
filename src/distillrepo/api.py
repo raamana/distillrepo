@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .analysis import analyze_files, module_path_for_config
 from .discovery import discover_python_files
-from .enrich import apply_radon_metrics, detect_unused_candidates
+from .enrich import apply_pyright, apply_radon_metrics, apply_ruff, detect_unused_candidates
 from .graphs import build_import_graph, compute_reachability, detect_cycles, order_modules, render_call_graph, render_import_forest, render_import_tree
 from .ir import write_ir_bundle
 from .models import AnalysisResult, Config, FileInfo
@@ -69,6 +69,9 @@ def analyze(config: Config) -> AnalysisResult:
             raise ValueError(f"Entry function not found: {config.entry_point_function} in {config.entry_point_module}")
 
     warnings.extend(resolve_calls(files, config))
+    warnings.extend(apply_ruff(files, config))
+    pyright_warnings, semantic_note = apply_pyright(files, config)
+    warnings.extend(pyright_warnings)
     import_graph = build_import_graph(files)
     cycles = detect_cycles(import_graph)
     reachable_count, unreachable_count, root_reachability = compute_reachability(files, import_graph, root_modules)
@@ -112,6 +115,7 @@ def analyze(config: Config) -> AnalysisResult:
         unreachable_count=unreachable_count,
         warnings=warnings,
         unused_candidates=unused_candidates,
+        semantic_note=semantic_note,
         source_selection=source_selection,
         supplemental_files=supplemental_files,
         supplemental_skipped=supplemental_skipped,

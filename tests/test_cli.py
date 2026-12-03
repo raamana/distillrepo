@@ -57,9 +57,9 @@ class CliTests(unittest.TestCase):
                 result = self._run_cli([*flags, "--output", str(output)], cwd=project)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 bundle = output.read_text()
-                self.assertIn("# Review mode: full", bundle)
-                self.assertIn("# Files analyzed: 12", bundle)
-                self.assertIn("# Complexity Hotspots", bundle)
+                self.assertIn("| Mode: full", bundle)
+                self.assertIn("| Files: 12", bundle)
+                self.assertIn("# Hotspots [HEURISTIC]", bundle)
                 for index in range(12):
                     self.assertIn(f"return 'body-{index}'", bundle)
                 self.assertNotIn("# FILE: src/sample_pkg/cli.py", bundle)
@@ -73,7 +73,7 @@ class CliTests(unittest.TestCase):
             output = project / "bundle.txt"
             result = self._run_cli(["--include-path", "app.yaml", "--output", str(output)], cwd=project)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("# Files analyzed: 0", output.read_text())
+            self.assertIn("| Files: 0", output.read_text())
             self.assertIn("runtime: python311", output.read_text())
 
     def test_selected_explicit_invalid_entrypoint_still_errors(self) -> None:
@@ -99,7 +99,7 @@ class CliTests(unittest.TestCase):
             bundles = sorted(project.glob("distilled.sample_pkg.*.py"))
             self.assertEqual(len(bundles), 1)
             self.assertFalse((project / "src" / "sample_pkg" / ".distillrepo").exists())
-            self.assertIn("# Review mode: full", bundles[0].read_text(encoding="utf-8"))
+            self.assertIn("| Mode: full", bundles[0].read_text(encoding="utf-8"))
 
     def test_missing_input_path_reports_cli_error_without_traceback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -147,7 +147,7 @@ class CliTests(unittest.TestCase):
             bundle = output.read_text(encoding="utf-8")
             self.assertIn("# Distillrepo Review Bundle", bundle)
             self.assertIn("# Source selection: git tracked files", bundle)
-            self.assertIn("# Files analyzed: 2", bundle)
+            self.assertIn("| Files: 2", bundle)
             self.assertIn("# Supplemental files bundled: 3", bundle)
             self.assertIn("# FILE: src/sample_pkg/cli.py", bundle)
             self.assertIn("# FILE: README.md", bundle)
@@ -235,7 +235,7 @@ class CliTests(unittest.TestCase):
 
             self.assertEqual(result.returncode, 0, result.stderr)
             bundle = output.read_text(encoding="utf-8")
-            self.assertIn("# Entry point: scripts/run_dashboard.py:main", bundle)
+            self.assertIn("| Entry: scripts/run_dashboard.py:main", bundle)
             self.assertIn("# FILE: scripts/run_dashboard.py", bundle)
             self.assertIn("# FILE: src/sample_pkg/worker.py", bundle)
 
@@ -274,8 +274,8 @@ class CliTests(unittest.TestCase):
 
             self.assertEqual(result.returncode, 0, result.stderr)
             bundle = output.read_text(encoding="utf-8")
-            self.assertIn("# Entry point: scripts/run-dashboard.py", bundle)
-            self.assertIn("# Call Graph\n- n/a (module-level entrypoint; no single function selected)", bundle)
+            self.assertIn("| Entry: scripts/run-dashboard.py", bundle)
+            self.assertIn("# Call Graph [HEURISTIC]\n- n/a (module-level entrypoint; no single function selected)", bundle)
             self.assertIn("# FILE: scripts/run-dashboard.py", bundle)
 
     def test_version_reports_source_version(self) -> None:
