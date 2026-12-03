@@ -22,6 +22,8 @@ Large repos are awkward to review with an LLM if you only have two bad options:
 
 ## Latest Features
 
+Version `0.60` adds the review layout to every bundle except `plain_concat`: a repo map at the start, middle, and end, per-file facts, and a midpoint checkpoint. `full` keeps every source line and ignores size caps and call-graph depth. Shortened modes still compress file bodies, and they list every symbol.
+
 Version `0.55` fixes entrypoint errors with `--include-path` and `--git`. These selectors require no entry module or `main()` function. They default to `full`: analyze every selected Python file and concatenate the full source with analysis context. Independent files are retained even when no selected module imports them. Use `--review-mode` explicitly if you want compression.
 
 An explicit `--entry-point-module` remains optional and is validated against the selected files. `--entry-point-function` requires that module when using file selection. Config/template-only selections also work; the bundle reports that no Python static analysis was possible. Git and explicit path selection cannot be combined.
