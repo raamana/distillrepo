@@ -110,7 +110,7 @@ def generate_observations(files: dict[str, FileInfo], cycles: list[list[str]], h
     observations.append(f"Lowest maintainability module: {lowest_mi.module_path} ({lowest_mi.maintainability_index:.1f}).")
     unreachable = sorted(file_info.module_path for file_info in files.values() if file_info.depth_from_entry < 0)
     if unreachable:
-        observations.append(f"Not reached from root set: {', '.join(unreachable[:6])}.")
+        observations.append(f"Not reached from root set: {', '.join(unreachable)}.")
     if cycles:
         observations.append(f"Import cycles detected: {len(cycles)}.")
     if hotspots:

@@ -10,9 +10,9 @@ def render_bundle(result: AnalysisResult) -> str:
         result.original_tokens = _original_tokens(result)
         result.bundle_tokens = estimate_tokens(rendered)
         return rendered
-    if result.config.review_mode == "concat":
+    if result.config.review_mode in {"concat", "full"}:
         ordered_files = [result.files[module_path] for module_path in result.ordered_modules]
-        concat_body = True
+        concat_body = result.config.review_mode == "concat"
     else:
         ordered_files = _apply_budgets(result)
         concat_body = False
@@ -107,7 +107,7 @@ def _entrypoint_label(result: AnalysisResult) -> str:
     return "n/a (library mode)"
 
 
-def _hotspot_lines(hotspots: list[FunctionInfo], limit: int | None = 12) -> list[str]:
+def _hotspot_lines(hotspots: list[FunctionInfo], limit: int | None = None) -> list[str]:
     if not hotspots:
         return ["- none"]
     selected = hotspots if limit is None else hotspots[:limit]
@@ -117,7 +117,7 @@ def _hotspot_lines(hotspots: list[FunctionInfo], limit: int | None = 12) -> list
     ]
 
 
-def _cycle_lines(cycles: list[list[str]], limit: int | None = 5) -> list[str]:
+def _cycle_lines(cycles: list[list[str]], limit: int | None = None) -> list[str]:
     if not cycles:
         return ["- none"]
     selected = cycles if limit is None else cycles[:limit]
@@ -282,10 +282,11 @@ def _source_blocks(
             index[key] = []
             grouped.append((key, index[key]))
         index[key].append(file_info)
+    preserve_source = result.config.review_mode == "full"
     blocks: list[tuple[FileInfo, list[str]]] = []
     for _, files in grouped:
         for file_info in files:
-            blocks.append((file_info, _rich_file_block(file_info, callers, concat_body)))
+            blocks.append((file_info, _rich_file_block(file_info, callers, concat_body, preserve_source)))
     if not blocks:
         return ["# No files included."]
     return _insert_midpoint(result, blocks)
@@ -421,6 +422,7 @@ def _rich_file_block(
     file_info: FileInfo,
     callers: dict[tuple[str, str], list[str]],
     concat_body: bool,
+    preserve_source: bool = False,
 ) -> list[str]:
     header = [
         f"# FILE: {file_info.relative_path}",
@@ -445,7 +447,7 @@ def _rich_file_block(
     header.extend(_fact_lines("# UNREAD", _unread_lines(file_info)))
     header.extend(_fact_lines("# OVERRIDES", _override_lines(file_info)))
     header.extend(_fact_lines("# FINDINGS", _finding_lines(file_info)))
-    body = _layout_body(file_info, concat_body)
+    body = _layout_body(file_info, concat_body, preserve_source)
     return header + [""] + body
 
 
@@ -526,19 +528,23 @@ def _fact_lines(title: str, lines: list[str]) -> list[str]:
     return [title, *lines]
 
 
-def _layout_body(file_info: FileInfo, concat_body: bool) -> list[str]:
+def _layout_body(file_info: FileInfo, concat_body: bool, preserve_source: bool = False) -> list[str]:
     if concat_body:
         return _concat_source(file_info.cleaned_source) or [""]
     if file_info.inclusion_mode == "full":
-        return _annotated_source_lines(file_info)
+        return _annotated_source_lines(file_info, preserve_source)
     if file_info.inclusion_mode == "summary":
         return _summary_lines(file_info)
     return _signature_lines(file_info)
 
 
-def _annotated_source_lines(file_info: FileInfo) -> list[str]:
-    lines = file_info.cleaned_source.splitlines() or [""]
-    offset = _cleaned_source_offset(file_info.source, lines)
+def _annotated_source_lines(file_info: FileInfo, preserve_source: bool = False) -> list[str]:
+    if preserve_source:
+        lines = file_info.source.splitlines() or [""]
+        offset = 0
+    else:
+        lines = file_info.cleaned_source.splitlines() or [""]
+        offset = _cleaned_source_offset(file_info.source, lines)
     before: dict[int, list[str]] = {}
     after: dict[int, list[str]] = {}
     for function in file_info.functions.values():
@@ -639,31 +645,24 @@ def _summary_lines(file_info: FileInfo) -> list[str]:
     if file_info.module_docstring:
         lines.append(f'"""{_short_doc(file_info.module_docstring, limit=90, max_lines=2)}"""')
     if file_info.imports:
-        lines.append(f"# Internal imports: {', '.join(file_info.imports[:4])}")
-    class_count = 0
-    method_count = 0
-    for class_name in file_info.classes[:6]:
+        lines.append(f"# Internal imports: {', '.join(file_info.imports)}")
+    methods_by_class: dict[str, list[FunctionInfo]] = {}
+    for function in file_info.functions.values():
+        if function.class_name:
+            methods_by_class.setdefault(function.class_name, []).append(function)
+    for class_name in file_info.classes:
         bases = ", ".join(file_info.class_bases.get(class_name, [])) or "object"
         lines.append(f"class {class_name}({bases}): ...")
-        class_count += 1
-        for function in sorted(file_info.functions.values(), key=lambda item: (item.class_name or "", item.lineno)):
-            if function.class_name == class_name and method_count < 10:
-                lines.append(f"    {function.signature_text}: ...")
-                if function.docstring:
-                    lines.append(f'    """{_short_doc(function.docstring, limit=72, max_lines=1)}"""')
-                method_count += 1
-    standalone_count = 0
-    for function in sorted(file_info.functions.values(), key=lambda item: item.lineno):
-        if function.class_name is None and standalone_count < 12:
-            lines.append(f"{function.signature_text}: ...")
+        for function in sorted(methods_by_class.get(class_name, []), key=lambda item: item.lineno):
+            lines.append(f"    {function.signature_text}: ...")
             if function.docstring:
                 lines.append(f'    """{_short_doc(function.docstring, limit=72, max_lines=1)}"""')
-            standalone_count += 1
-    omitted = len(file_info.classes) - class_count + sum(
-        1 for function in file_info.functions.values() if function.class_name is None
-    ) - standalone_count
-    if omitted > 0:
-        lines.append(f"# ... {omitted} more symbols omitted")
+    for function in sorted(file_info.functions.values(), key=lambda item: item.lineno):
+        if function.class_name is not None:
+            continue
+        lines.append(f"{function.signature_text}: ...")
+        if function.docstring:
+            lines.append(f'"""{_short_doc(function.docstring, limit=72, max_lines=1)}"""')
     return lines
 
 
@@ -671,17 +670,11 @@ def _signature_lines(file_info: FileInfo) -> list[str]:
     lines = ["# Signatures"]
     if file_info.module_docstring:
         lines.append(f'"""{_short_doc(file_info.module_docstring, limit=70, max_lines=1)}"""')
-    shown = 0
-    for class_name in file_info.classes[:8]:
+    for class_name in file_info.classes:
         bases = ", ".join(file_info.class_bases.get(class_name, [])) or "object"
         lines.append(f"class {class_name}({bases}): ...")
-        shown += 1
-    for function in sorted(file_info.functions.values(), key=lambda item: item.lineno)[:20]:
+    for function in sorted(file_info.functions.values(), key=lambda item: item.lineno):
         lines.append(f"{function.signature_text}: ...")
-        shown += 1
-    total_symbols = len(file_info.classes) + len(file_info.functions)
-    if total_symbols > shown:
-        lines.append(f"# ... {total_symbols - shown} more symbols omitted")
     return lines
 
 

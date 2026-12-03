@@ -132,7 +132,7 @@ def _repo_summary_markdown(result: AnalysisResult) -> str:
         "",
         "## Root modules",
     ])
-    for root in result.root_modules[:10]:
+    for root in _bounded(result, result.root_modules, 10):
         kind = result.root_kinds.get(root, "root")
         coverage = result.root_reachability.get(root, 0)
         lines.append(f"- `{root}` ({kind}, reaches {coverage} modules)")
@@ -145,7 +145,7 @@ def _repo_summary_markdown(result: AnalysisResult) -> str:
             ]
         )
     lines.extend(["", "## Main modules"])
-    for file_info in _top_modules(result, limit=6):
+    for file_info in _top_modules(result, None if result.config.review_mode == "full" else 6):
         lines.append(
             f"- `{file_info.module_path}`: score={file_info.importance_score:.2f}, "
             f"fan-in={file_info.fan_in}, max_cc={file_info.max_complexity}"
@@ -156,15 +156,15 @@ def _repo_summary_markdown(result: AnalysisResult) -> str:
             "## High-complexity areas",
         ]
     )
-    for hotspot in result.hotspots[:5]:
+    for hotspot in _bounded(result, result.hotspots, 5):
         lines.append(f"- `{hotspot.module_path}:{hotspot.qualified_name}` (cc={hotspot.cyclomatic_complexity})")
     if result.observations:
         lines.extend(["", "## Observations"])
-        for observation in result.observations[:6]:
+        for observation in _bounded(result, result.observations, 6):
             lines.append(f"- {observation}")
     if result.unused_candidates:
         lines.extend(["", "## Possible Unused Symbols"])
-        for candidate in result.unused_candidates[:6]:
+        for candidate in _bounded(result, result.unused_candidates, 6):
             location = f"{Path(candidate.path).name}:{candidate.first_lineno}"
             lines.append(f"- `{candidate.name}` ({candidate.typ}, confidence={candidate.confidence}) at {location}")
     return "\n".join(lines).rstrip() + "\n"
@@ -213,7 +213,7 @@ def _symbols_payload(result: AnalysisResult) -> list[dict]:
                     "path": file_info.relative_path,
                     "span": {"start": function.lineno, "end": function.end_lineno},
                     "signature": function.signature_text,
-                    "doc": _short_text(function.docstring),
+                    "doc": function.docstring if result.config.review_mode == "full" else _short_text(function.docstring),
                     "tags": _function_tags(function, result, symbol_id in unused_ids),
                     "root_count": len(file_info.reached_by_roots),
                     "reached_by_roots": file_info.reached_by_roots,
@@ -281,8 +281,10 @@ def _entrypoints_payload(result: AnalysisResult) -> list[dict]:
 
 def _chunks_payload(result: AnalysisResult) -> list[dict]:
     chunks: list[dict] = []
-    for index, file_info in enumerate(_top_modules(result, limit=8), start=1):
-        members = [_symbol_id(function) for function in _top_functions(file_info, limit=6)]
+    module_limit = None if result.config.review_mode == "full" else 8
+    function_limit = None if result.config.review_mode == "full" else 6
+    for index, file_info in enumerate(_top_modules(result, module_limit), start=1):
+        members = [_symbol_id(function) for function in _top_functions(file_info, function_limit)]
         chunks.append(
             {
                 "chunk_id": f"chunk:{file_info.module_path}",
@@ -298,7 +300,7 @@ def _chunks_payload(result: AnalysisResult) -> list[dict]:
 
 def _hotspots_payload(result: AnalysisResult) -> list[dict]:
     payload = []
-    for hotspot in result.hotspots[:20]:
+    for hotspot in _bounded(result, result.hotspots, 20):
         payload.append(
             {
                 "target": _symbol_id(hotspot),
@@ -391,16 +393,29 @@ def _exported_symbols(file_info: FileInfo) -> list[str]:
     return [f"{file_info.module_path}.{function.qualified_name}" for function in file_info.functions.values() if not function.name.startswith("_")]
 
 
-def _top_modules(result: AnalysisResult, limit: int) -> list[FileInfo]:
+def _bounded(result: AnalysisResult, items, limit: int) -> list:
+    values = list(items)
+    if result.config.review_mode == "full":
+        return values
+    return values[:limit]
+
+
+def _top_modules(result: AnalysisResult, limit: int | None) -> list[FileInfo]:
     modules = [result.files[module_path] for module_path in result.ordered_modules]
-    return sorted(modules, key=lambda item: (-item.importance_score, item.module_path))[:limit]
+    ordered = sorted(modules, key=lambda item: (-item.importance_score, item.module_path))
+    if limit is None:
+        return ordered
+    return ordered[:limit]
 
 
-def _top_functions(file_info: FileInfo, limit: int) -> list[FunctionInfo]:
-    return sorted(
+def _top_functions(file_info: FileInfo, limit: int | None) -> list[FunctionInfo]:
+    ordered = sorted(
         file_info.functions.values(),
         key=lambda item: (-item.cyclomatic_complexity, item.lineno, item.qualified_name),
-    )[:limit]
+    )
+    if limit is None:
+        return ordered
+    return ordered[:limit]
 
 
 def _chunk_summary(file_info: FileInfo) -> str:

@@ -89,8 +89,9 @@ def analyze(config: Config) -> AnalysisResult:
         if config.analysis_kind == "application" and entry_module
         else render_import_forest(import_graph, files, root_modules)
     )
+    call_depth = None if config.review_mode == "full" else config.call_graph_depth
     call_graph_lines = (
-        render_call_graph(files, entry_module, config.entry_point_function, config.call_graph_depth)
+        render_call_graph(files, entry_module, config.entry_point_function, call_depth)
         if config.entry_point_function
         else ["- n/a (module-level entrypoint; no single function selected)"]
     )

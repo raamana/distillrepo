@@ -3,8 +3,8 @@ import unittest
 from pathlib import Path
 
 from distillrepo.api import analyze
-from distillrepo.models import Config
-from distillrepo.render import render_bundle
+from distillrepo.models import Config, FileInfo, FunctionInfo
+from distillrepo.render import _signature_lines, _summary_lines, render_bundle
 
 
 def _write_package(root: Path) -> None:
@@ -106,6 +106,93 @@ class ReviewLayoutTests(unittest.TestCase):
         self.assertIn("user unread on the elif", bundle)
         self.assertIn("Child.save ->", bundle)
         self.assertIn("[import-binding]", bundle)
+
+    def test_summary_and_signature_keep_every_symbol(self) -> None:
+        functions = {}
+        for index in range(15):
+            functions[f"m{index}"] = FunctionInfo(
+                name=f"m{index}",
+                qualified_name=f"C0.m{index}",
+                file_path=self.root / "pkg" / "wide.py",
+                module_path="pkg.wide",
+                lineno=index + 1,
+                end_lineno=index + 2,
+                is_method=True,
+                class_name="C0",
+                docstring=None,
+                signature_text=f"def m{index}(self)",
+            )
+        for index in range(13):
+            functions[f"f{index}"] = FunctionInfo(
+                name=f"f{index}",
+                qualified_name=f"f{index}",
+                file_path=self.root / "pkg" / "wide.py",
+                module_path="pkg.wide",
+                lineno=100 + index,
+                end_lineno=101 + index,
+                is_method=False,
+                class_name=None,
+                docstring=None,
+                signature_text=f"def f{index}()",
+            )
+        file_info = FileInfo(
+            path=self.root / "pkg" / "wide.py",
+            relative_path="wide.py",
+            module_path="pkg.wide",
+            source="",
+            cleaned_source="",
+            lines=1,
+            sloc=1,
+            module_docstring=None,
+            classes=[f"C{index}" for index in range(9)],
+            functions=functions,
+            imports=[f"pkg.mod{index}" for index in range(6)],
+        )
+        rendered = "\n".join(_summary_lines(file_info) + _signature_lines(file_info))
+        self.assertNotIn("omitted", rendered)
+        for index in range(9):
+            self.assertIn(f"class C{index}(", rendered)
+        for index in range(15):
+            self.assertIn(f"def m{index}(self)", rendered)
+        for index in range(13):
+            self.assertIn(f"def f{index}()", rendered)
+        for index in range(6):
+            self.assertIn(f"pkg.mod{index}", rendered)
+
+    def test_full_mode_keeps_every_line_and_ignores_size_caps(self) -> None:
+        package = self.root / "kept" / "pkg"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        (package / "spaced.py").write_text(
+            "# ===== FILE: spaced.py\n\n\ndef kept():    \n    return 1\t\n\n\n\n\ndef next():\n    return 2\n",
+            encoding="utf-8",
+        )
+        steps = [("a", "b"), ("b", "c"), ("c", "d"), ("d", "e"), ("e", "f")]
+        chain = "\n".join(f"def {name}():\n    return {nxt}()\n" for name, nxt in steps)
+        chain += "def f():\n    return 1\n"
+        (package / "chain.py").write_text(chain, encoding="utf-8")
+        (package / "cli.py").write_text(
+            "from pkg.chain import a\n\ndef main():\n    return a()\n",
+            encoding="utf-8",
+        )
+        full = _config(self.root / "kept", "full")
+        full.max_tokens = 1
+        full.max_chars = 1
+        full.max_lines = 1
+        full.max_files = 1
+        full.call_graph_depth = 1
+        bundle = render_bundle(analyze(full))
+        self.assertIn("# ===== FILE: spaced.py", bundle)
+        self.assertIn("def kept():    ", bundle)
+        self.assertIn("return 1\t\n\n\n\n\ndef next():", bundle)
+        self.assertIn("# FILE: spaced.py", bundle)
+        self.assertIn("# FILE: chain.py", bundle)
+        self.assertIn("# FILE: cli.py", bundle)
+        self.assertIn("pkg.chain:f", bundle)
+        review = _config(self.root / "kept", "review")
+        review.call_graph_depth = 4
+        review_bundle = render_bundle(analyze(review))
+        self.assertNotIn("pkg.chain:f", review_bundle)
 
 
 if __name__ == "__main__":

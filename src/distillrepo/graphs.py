@@ -157,7 +157,7 @@ def render_import_forest(graph: dict[str, list[str]], files: dict[str, FileInfo]
     return lines
 
 
-def render_call_graph(files: dict[str, FileInfo], entry_module: str, entry_function: str, max_depth: int) -> list[str]:
+def render_call_graph(files: dict[str, FileInfo], entry_module: str, entry_function: str, max_depth: int | None) -> list[str]:
     if entry_module not in files:
         return [f"- missing entry module: {entry_module}"]
     entry = _locate_entry_function(files[entry_module], entry_function)
@@ -179,7 +179,7 @@ def render_call_graph(files: dict[str, FileInfo], entry_module: str, entry_funct
             lines.append(f"- {chain_text} (cycle)")
             return
         lines.append(f"- {chain_text}")
-        if depth >= max_depth:
+        if max_depth is not None and depth >= max_depth:
             return
         function = files[module_path].functions.get(qualified_name)
         if function is None:

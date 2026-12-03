@@ -71,20 +71,26 @@ def build_parser() -> argparse.ArgumentParser:
             "budgeted=more aggressive compression with less source retention; "
             "concat=cleaned source concat with lightweight static-analysis headers; "
             "plain_concat=cleaned source concat only, no added headers; "
-            "full=largest review bundle with analysis sections plus broad full-source inclusion."
+            "full=every file body, untruncated, plus the review layout. "
+            "Ignores --max-tokens, --max-chars, --max-lines, --max-files, and --call-graph-depth."
         ),
     )
-    parser.add_argument("--call-graph-depth", type=int, default=4, help="Maximum call graph depth.")
+    parser.add_argument(
+        "--call-graph-depth",
+        type=int,
+        default=4,
+        help="Maximum call graph depth. Ignored in full mode.",
+    )
     parser.add_argument(
         "--complexity-threshold",
         type=int,
         default=10,
         help="Threshold used by the hotspot heuristic; lower values surface more candidates.",
     )
-    parser.add_argument("--max-tokens", type=int, help="Cap estimated tokens for LLM bundle source material.")
-    parser.add_argument("--max-chars", type=int, help="Cap characters for LLM bundle source material.")
-    parser.add_argument("--max-lines", type=int, help="Cap lines for LLM bundle source material.")
-    parser.add_argument("--max-files", type=int, help="Cap included files in the LLM bundle source material.")
+    parser.add_argument("--max-tokens", type=int, help="Cap estimated tokens for LLM bundle source material. Ignored in full mode.")
+    parser.add_argument("--max-chars", type=int, help="Cap characters for LLM bundle source material. Ignored in full mode.")
+    parser.add_argument("--max-lines", type=int, help="Cap lines for LLM bundle source material. Ignored in full mode.")
+    parser.add_argument("--max-files", type=int, help="Cap included files in the LLM bundle source material. Ignored in full mode.")
     parser.add_argument("--exclude-dir", action="append", default=[], help="Directory name to exclude.")
     parser.add_argument("--exclude-glob", action="append", default=[], help="Glob pattern to exclude.")
     parser.add_argument("--exclude-regex", action="append", default=[], help="Regex pattern to exclude.")
