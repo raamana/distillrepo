@@ -5,6 +5,7 @@ __pycache__/
 .mypy_cache/
 dist/
 build/
+.test-runs/
 *.egg-info/
 .venv/
 venv/
