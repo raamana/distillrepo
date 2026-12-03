@@ -12,6 +12,7 @@ except ImportError:
     import tomli as tomllib  # type: ignore[no-redef]
 
 from .analysis import estimate_tokens, normalize_source_whitespace
+from .discovery import looks_like_test
 from .models import Config, SupplementalFile
 
 
@@ -99,12 +100,21 @@ def discover_selected_files(config: Config) -> SelectedFiles:
     supplemental_files: list[SupplementalFile] = []
     skipped: list[str] = []
     seen: set[Path] = set()
+    excluded_tests = 0
+    excluded_by_path = 0
+    excluded_prefixes = _exclude_path_prefixes(selection_root, config.exclude_paths)
     for path in sorted(paths):
         resolved = path.resolve()
         if resolved in seen:
             continue
         seen.add(resolved)
         rel = resolved.relative_to(selection_root).as_posix()
+        if _matches_excluded_path(rel, excluded_prefixes):
+            excluded_by_path += 1
+            continue
+        if config.include_git_tracked and not config.include_tests and looks_like_test(Path(rel)):
+            excluded_tests += 1
+            continue
         skip_reason = _skip_reason(resolved, rel, config, declared_resources)
         if skip_reason:
             skipped.append(f"{rel}: {skip_reason}")
@@ -118,6 +128,11 @@ def discover_selected_files(config: Config) -> SelectedFiles:
             continue
         supplemental_files.append(supplemental)
 
+    if excluded_tests:
+        skipped.append(f"{excluded_tests} test files excluded; pass --include-tests to bundle them")
+    if excluded_by_path:
+        skipped.append(f"{excluded_by_path} files excluded by --exclude-paths")
+
     return SelectedFiles(
         root=selection_root,
         selection=selection,
@@ -125,6 +140,25 @@ def discover_selected_files(config: Config) -> SelectedFiles:
         supplemental_files=supplemental_files,
         skipped=skipped,
     )
+
+
+def _exclude_path_prefixes(root: Path, exclude_paths: list[Path]) -> list[Path]:
+    prefixes: list[Path] = []
+    resolved_root = root.resolve()
+    for item in exclude_paths:
+        selected = item if item.is_absolute() else resolved_root / item
+        if not selected.exists():
+            raise ValueError(f"Excluded path does not exist: {selected}")
+        try:
+            prefixes.append(selected.resolve().relative_to(resolved_root))
+        except ValueError as exc:
+            raise ValueError(f"Excluded path is outside the selected root: {selected}") from exc
+    return prefixes
+
+
+def _matches_excluded_path(relative_path: str, prefixes: list[Path]) -> bool:
+    relative = Path(relative_path)
+    return any(relative == prefix or prefix in relative.parents for prefix in prefixes)
 
 
 def _git_tracked_paths(root: Path) -> tuple[list[Path], Path]:

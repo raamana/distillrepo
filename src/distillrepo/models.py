@@ -156,6 +156,7 @@ class Config:
     include_tests: bool = False
     include_git_tracked: bool = False
     include_paths: list[Path] = field(default_factory=list)
+    exclude_paths: list[Path] = field(default_factory=list)
     max_tokens: int | None = None
     max_chars: int | None = None
     max_lines: int | None = None

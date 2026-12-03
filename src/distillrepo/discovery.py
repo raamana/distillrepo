@@ -22,13 +22,13 @@ def discover_python_files(config: Config) -> list[Path]:
             continue
         if any(pattern.search(rel_posix) for pattern in regexes):
             continue
-        if not config.include_tests and _looks_like_test(rel):
+        if not config.include_tests and looks_like_test(rel):
             continue
         files.append(path)
     return files
 
 
-def _looks_like_test(path: Path) -> bool:
+def looks_like_test(path: Path) -> bool:
     parts = {part.lower() for part in path.parts}
     if "tests" in parts or "test" in parts:
         return True

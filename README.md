@@ -22,6 +22,8 @@ Large repos are awkward to review with an LLM if you only have two bad options:
 
 ## Latest Features
 
+Version `0.61` lets `--git` skip tests unless `--include-tests` is set, and skip any tracked files or directories named with `--exclude-paths`.
+
 Version `0.60` adds the review layout to every bundle except `plain_concat`: a repo map at the start, middle, and end, per-file facts, and a midpoint checkpoint. `full` keeps every source line and ignores size caps and call-graph depth. Shortened modes still compress file bodies, and they list every symbol.
 
 Version `0.55` fixes entrypoint errors with `--include-path` and `--git`. These selectors require no entry module or `main()` function. They default to `full`: analyze every selected Python file and concatenate the full source with analysis context. Independent files are retained even when no selected module imports them. Use `--review-mode` explicitly if you want compression.
@@ -30,7 +32,7 @@ An explicit `--entry-point-module` remains optional and is validated against the
 
 - No-argument runs now analyze the current working directory in `full` mode and skip IR output, which is useful for quickly preparing one source-rich bundle for LLM review.
 - `--no-ir` skips writing `.distillrepo/` when you only want the single-file bundle.
-- `--git` uses Git-tracked files as the input set, then runs static analysis on tracked Python files and bundles tracked non-Python text as supplemental context.
+- `--git` uses Git-tracked files as the input set, then runs static analysis on tracked Python files and bundles tracked non-Python text as supplemental context. Tests are skipped unless `--include-tests` is set.
 - `--include-path app templates scripts` lets you choose specific files or folders before static analysis runs.
 - Module-level entrypoints are supported, so web apps and scripts without a `main()` function can still be analyzed from the module you point at.
 
@@ -216,7 +218,7 @@ Use the IR when you want deterministic machine-readable structure instead of one
 For LLM review:
 - start with `distilled.<package>.<date>.py`
 - use `distillrepo` with no arguments when you want a static-analysis-aware source package for the current repo
-- use `distillrepo . --git` when you want every Git-tracked text file in the selected tree considered for review
+- use `distillrepo . --git` when you want Git-tracked text in the selected tree considered for review, without tests
 - use `--include-path` when discovery should be constrained to specific folders
 - use `review` mode first unless you have a specific need
 - if the bundle still feels too large, try `architecture` or `budgeted`
@@ -282,7 +284,7 @@ This uses `full` mode, writes the bundle into the current working directory, and
 distillrepo . --git
 ```
 
-This treats Git-tracked files as the source of truth for discovery. Tracked Python files still go through static analysis; tracked non-Python text files, including Markdown and project metadata, are included as supplemental context. Binary or non-UTF-8 files cannot be embedded, and explicit exclusion flags still apply.
+This treats Git-tracked files as the source of truth for discovery. Tracked Python files still go through static analysis; tracked non-Python text files, including Markdown and project metadata, are included as supplemental context. Tests are skipped unless you pass `--include-tests`. `--exclude-paths` drops the tracked files or directories you name. Binary or non-UTF-8 files cannot be embedded, and explicit exclusion flags still apply.
 
 ### Bundle specific folders
 
@@ -408,7 +410,7 @@ Every run follows the same core order:
 - run static analysis over that Python set
 - render the review bundle with analysis sections, selected source, and any supplemental text context
 
-Default discovery walks Python files under the inferred package or project root. `--git` replaces that discovery step with `git ls-files` under the selected root, so tracked files are the source of truth. `--include-path` replaces discovery with the files under the folders you name, while still skipping obvious compiled/cache/binary files and honoring explicit exclusions.
+Default discovery walks Python files under the inferred package or project root and skips tests unless `--include-tests` is set. `--git` replaces that discovery step with `git ls-files` under the selected root and applies the same test exclusion. `--include-path` replaces discovery with the files under the folders you name, while still skipping obvious compiled/cache/binary files and honoring explicit exclusions.
 
 ## Size Notes
 

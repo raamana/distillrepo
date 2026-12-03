@@ -94,11 +94,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--exclude-dir", action="append", default=[], help="Directory name to exclude.")
     parser.add_argument("--exclude-glob", action="append", default=[], help="Glob pattern to exclude.")
     parser.add_argument("--exclude-regex", action="append", default=[], help="Regex pattern to exclude.")
-    parser.add_argument("--include-tests", action="store_true", help="Include tests in discovery.")
+    parser.add_argument(
+        "--include-tests",
+        action="store_true",
+        help="Include tests. Directory discovery and --git skip them unless this is set.",
+    )
     parser.add_argument(
         "--git",
         action="store_true",
-        help="Use Git-tracked files under the selected root as the input set before static analysis.",
+        help="Use Git-tracked files under the selected root as the input set before static analysis. Tests are skipped unless --include-tests is set.",
     )
     parser.add_argument(
         "--include-path",
@@ -107,6 +111,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="PATH",
         help="Use files under one or more files/directories as the input set before static analysis.",
+    )
+    parser.add_argument(
+        "--exclude-paths",
+        nargs="+",
+        type=Path,
+        default=[],
+        metavar="PATH",
+        help="With --git, skip these tracked files or directories and anything under them.",
     )
     parser.add_argument(
         "--no-jedi",
@@ -155,6 +167,8 @@ def main() -> int:
         args.review_mode = "full" if no_arg_invocation or args.git or args.include_path else "review"
     if args.git and args.include_path:
         parser.error("Choose either --git or --include-path.")
+    if args.exclude_paths and not args.git:
+        parser.error("--exclude-paths requires --git.")
     if (args.git or args.include_path) and args.entry_point_function and not args.entry_point_module:
         parser.error("--entry-point-function requires --entry-point-module with file selection.")
 
@@ -233,6 +247,7 @@ def main() -> int:
             include_tests=args.include_tests,
             include_git_tracked=args.git,
             include_paths=list(args.include_path),
+            exclude_paths=list(args.exclude_paths),
             max_tokens=args.max_tokens,
             max_chars=args.max_chars,
             max_lines=args.max_lines,

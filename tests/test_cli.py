@@ -156,6 +156,79 @@ class CliTests(unittest.TestCase):
             self.assertNotIn("untracked.txt", bundle)
             self.assertNotIn("worker.py", bundle)
 
+    def test_git_mode_skips_tests_unless_requested(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            self._write_sample_project(project)
+            tests = project / "tests"
+            tests.mkdir()
+            (tests / "test_api.py").write_text("def test_api():\n    return 1\n", encoding="utf-8")
+            (tests / "data.json").write_text('{"case": 1}\n', encoding="utf-8")
+            (project / "src" / "sample_pkg" / "test_helper.py").write_text(
+                "def test_helper():\n    return 2\n", encoding="utf-8"
+            )
+            subprocess.run(["git", "init"], cwd=project, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "add", "tests", "src/sample_pkg/test_helper.py", "src/sample_pkg/cli.py"],
+                cwd=project,
+                check=True,
+            )
+            output = project / "git-bundle.txt"
+            result = self._run_cli([".", "--git", "--no-ir", "--output", str(output)], cwd=project)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            bundle = output.read_text(encoding="utf-8")
+            self.assertIn("# FILE: src/sample_pkg/cli.py", bundle)
+            self.assertNotIn("# FILE: tests/test_api.py", bundle)
+            self.assertNotIn("# FILE: tests/data.json", bundle)
+            self.assertNotIn("# FILE: src/sample_pkg/test_helper.py", bundle)
+            self.assertIn("3 test files excluded; pass --include-tests to bundle them", bundle)
+
+            included = project / "with-tests.txt"
+            result = self._run_cli(
+                [".", "--git", "--include-tests", "--no-ir", "--output", str(included)],
+                cwd=project,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            bundled = included.read_text(encoding="utf-8")
+            self.assertIn("# FILE: tests/test_api.py", bundled)
+            self.assertIn("# FILE: tests/data.json", bundled)
+            self.assertIn("# FILE: src/sample_pkg/test_helper.py", bundled)
+            self.assertNotIn("test files excluded", bundled)
+
+    def test_git_exclude_paths_drops_named_files_and_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            self._write_sample_project(project)
+            vendor = project / "vendor"
+            vendor.mkdir()
+            (vendor / "lib.py").write_text("def vendored():\n    return 1\n", encoding="utf-8")
+            notes = project / "notes"
+            notes.mkdir()
+            (notes / "extra.md").write_text("# Extra\n", encoding="utf-8")
+            (project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+            subprocess.run(["git", "init"], cwd=project, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "add", "vendor", "notes", "uv.lock", "src/sample_pkg/cli.py"],
+                cwd=project,
+                check=True,
+            )
+            output = project / "git-bundle.txt"
+            result = self._run_cli(
+                [".", "--git", "--exclude-paths", "vendor", "notes", "uv.lock", "--no-ir", "--output", str(output)],
+                cwd=project,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            bundle = output.read_text(encoding="utf-8")
+            self.assertIn("# FILE: src/sample_pkg/cli.py", bundle)
+            self.assertNotIn("# FILE: vendor/lib.py", bundle)
+            self.assertNotIn("# FILE: notes/extra.md", bundle)
+            self.assertNotIn("# FILE: uv.lock", bundle)
+            self.assertIn("3 files excluded by --exclude-paths", bundle)
+
+            rejected = self._run_cli([".", "--exclude-paths", "vendor"], cwd=project)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("--exclude-paths requires --git", rejected.stderr)
+
     def test_include_path_bundles_multiple_selected_folders(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp)
@@ -282,7 +355,7 @@ class CliTests(unittest.TestCase):
         result = self._run_cli(["--version"], cwd=REPO_ROOT)
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "distillrepo 0.60")
+        self.assertEqual(result.stdout.strip(), "distillrepo 0.61")
 
     def _run_cli(self, args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
