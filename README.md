@@ -9,24 +9,23 @@ Common outputs:
 
 ## Why use distillrepo
 
-Large repos are awkward to review with an LLM if you only have two bad options:
-- paste raw source and waste context
-- paste a vague summary and lose important detail
+Reviewing a large repository with an LLM usually fails in one of two ways:
+- pasting raw source with no structural anchors so the model loses track of cross-file callers, cycles, and code in the middle of a long prompt
+- pasting an aggressive summary that drops the exact lines where bugs live
 
-`distillrepo` sits in the middle:
-- it can package the relevant source into one reviewable file
-- it adds static-analysis context such as imports, inferred roots, call graphs, hotspots, and symbols
-- compresses lower-priority areas into summaries or signatures
-- keeps a structured IR for retrieval, ranking, and follow-up analysis
-- it helps with LLM-assisted review when you do not have an agent-assisted IDE such as Cursor, Windsurf, or a local coding agent wired into the repo
+`distillrepo` builds a deterministic, single-file review document:
+- in `full` mode, it keeps every source line intact while adding a full repo map up front, compact midpoint and closing maps, subsystem grouping, callers, overrides, swallowed-exception flags, and unread-parameter notes
+- when context is tight, compressed modes (`review`, `architecture`, `hotspots`, `entrypath`, `budgeted`) selectively summarize lower-priority modules while keeping every symbol visible
+- it can also emit a structured `.distillrepo/` IR for agents and downstream tooling
+- it skips sensitive files (`.env`, `*.key`, `*.pem`) and external symlinks by default
 
 ## Latest Features
 
-Version `0.61` lets `--git` skip tests unless `--include-tests` is set, and skip any tracked files or directories named with `--exclude-paths`.
-
-Version `0.60` adds the review layout to every bundle except `plain_concat`: a repo map at the start, middle, and end, per-file facts, and a midpoint checkpoint. `full` keeps every source line and ignores size caps and call-graph depth. Shortened modes still compress file bodies, and they list every symbol.
-
-Version `0.55` fixes entrypoint errors with `--include-path` and `--git`. These selectors require no entry module or `main()` function. They default to `full`: analyze every selected Python file and concatenate the full source with analysis context. Independent files are retained even when no selected module imports them. Use `--review-mode` explicitly if you want compression.
+- `--exclude-paths` works across all discovery modes (default discovery, `--include-path`, and `--git`) to drop named files or directories such as lockfiles, vendored trees, or fixtures.
+- Every mode except `plain_concat` shares the review layout: a full repo map at the start, compact `path:name Lstart-end` maps at the midpoint and end, deduplicated hotspots and cycles, indented call graph, per-file callers/overrides/swallowed exceptions, and concise inline markers on long functions.
+- `full` keeps every source line, ignores size caps and call-graph depth, and trims redundant per-file headers that merely repeat the body below.
+- `--git` skips tests unless `--include-tests` is set, matching normal directory discovery.
+- `--include-path` and `--git` require no entry module or `main()` function and default to `full` mode. Use `--review-mode` explicitly if you want compression.
 
 An explicit `--entry-point-module` remains optional and is validated against the selected files. `--entry-point-function` requires that module when using file selection. Config/template-only selections also work; the bundle reports that no Python static analysis was possible. Git and explicit path selection cannot be combined.
 
@@ -284,7 +283,7 @@ This uses `full` mode, writes the bundle into the current working directory, and
 distillrepo . --git
 ```
 
-This treats Git-tracked files as the source of truth for discovery. Tracked Python files still go through static analysis; tracked non-Python text files, including Markdown and project metadata, are included as supplemental context. Tests are skipped unless you pass `--include-tests`. `--exclude-paths` drops the tracked files or directories you name. Binary or non-UTF-8 files cannot be embedded, and explicit exclusion flags still apply.
+This treats Git-tracked files as the source of truth for discovery. Tracked Python files still go through static analysis; tracked non-Python text files, including Markdown and project metadata, are included as supplemental context. Tests are skipped unless you pass `--include-tests`. `--exclude-paths` drops any files or directories you name (in `--git`, `--include-path`, or default discovery). Sensitive files (`.env`, `*.key`, `*.pem`), binary/non-UTF-8 files, and files over 1 MB are skipped by default, and explicit exclusion flags still apply.
 
 ### Bundle specific folders
 

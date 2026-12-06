@@ -8,7 +8,7 @@ version = "0.61"
 description = "Package Python repositories into static-analysis-aware review bundles for LLMs."
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 authors = [
   { name = "Reddy" },
 ]
@@ -26,7 +26,6 @@ classifiers = [
   "Intended Audience :: Developers",
   "License :: OSI Approved :: Apache Software License",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.9",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
@@ -43,6 +42,7 @@ dependencies = [
 [project.optional-dependencies]
 analysis = ["jedi", "radon", "vulture"]
 review = ["ruff", "basedpyright"]
+dev = ["pytest", "ruff", "basedpyright"]
 
 [project.scripts]
 distillrepo = "distillrepo.cli:main"
@@ -57,12 +57,24 @@ exclude = [
 
 [tool.hatch.build.targets.sdist]
 exclude = [
-  "/.test-runs",
-  "/cmd2pkg",
   "/distilled.*.py",
   "/distilled.*.txt",
-  "/idea goals and purpose.md",
   "/src/distillrepo/.distillrepo",
   "/src/distillrepo/distilled.*.py",
   "/src/distillrepo/distilled.*.txt",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+
+[tool.coverage.run]
+branch = true
+source = ["src/distillrepo"]
+omit = ["src/distillrepo/__main__.py"]
+
+[tool.coverage.report]
+exclude_also = [
+  "if __name__ == .__main__.:",
+  "if TYPE_CHECKING:",
+  "pragma: no cover",
 ]
