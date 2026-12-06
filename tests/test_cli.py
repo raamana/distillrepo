@@ -225,9 +225,104 @@ class CliTests(unittest.TestCase):
             self.assertNotIn("# FILE: uv.lock", bundle)
             self.assertIn("3 files excluded by --exclude-paths", bundle)
 
-            rejected = self._run_cli([".", "--exclude-paths", "vendor"], cwd=project)
-            self.assertNotEqual(rejected.returncode, 0)
-            self.assertIn("--exclude-paths requires --git", rejected.stderr)
+            # --exclude-paths also works with --include-path and default discovery
+            inc_output = project / "inc-bundle.txt"
+            inc_result = self._run_cli(
+                [".", "--include-path", "src/sample_pkg", "vendor", "--exclude-paths", "vendor", "--no-ir", "--output", str(inc_output)],
+                cwd=project,
+            )
+            self.assertEqual(inc_result.returncode, 0, inc_result.stderr)
+            inc_bundle = inc_output.read_text(encoding="utf-8")
+            self.assertIn("# FILE: src/sample_pkg/cli.py", inc_bundle)
+            self.assertNotIn("# FILE: vendor/lib.py", inc_bundle)
+
+            default_output = project / "default-bundle.py"
+            default_result = self._run_cli(
+                [".", "--exclude-paths", "src/sample_pkg/worker.py", "--review-mode", "full", "--no-ir", "--output", str(default_output)],
+                cwd=project,
+            )
+            self.assertEqual(default_result.returncode, 0, default_result.stderr)
+            default_bundle = default_output.read_text(encoding="utf-8")
+            self.assertIn("# FILE: cli.py", default_bundle)
+            self.assertNotIn("# FILE: worker.py", default_bundle)
+
+    def test_secret_files_and_escaping_symlinks_are_skipped_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            project = base / "proj"
+            outside = base / "outside.txt"
+            outside.write_text("TOP_SECRET_OUTSIDE\n", encoding="utf-8")
+            self._write_sample_project(project)
+            (project / ".env").write_text("API_KEY=supersecret\n", encoding="utf-8")
+            (project / ".env.example").write_text("API_KEY=changeme\n", encoding="utf-8")
+            (project / "private.key").write_text("PRIVATE KEY DATA\n", encoding="utf-8")
+            (project / "escape_link.txt").symlink_to(outside)
+            output = project / "bundle.txt"
+
+            result = self._run_cli(
+                [".", "--include-path", "src/sample_pkg", ".env", ".env.example", "private.key", "escape_link.txt", "--no-ir", "--output", str(output)],
+                cwd=project,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            bundle = output.read_text(encoding="utf-8")
+            self.assertNotIn("supersecret", bundle)
+            self.assertNotIn("PRIVATE KEY DATA", bundle)
+            self.assertNotIn("TOP_SECRET_OUTSIDE", bundle)
+            self.assertIn("API_KEY=changeme", bundle)
+            self.assertIn("sensitive file excluded by default", bundle)
+            self.assertIn("symlink outside root or broken", bundle)
+
+    def test_invalid_regex_and_malformed_pyproject_report_clean_cli_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            self._write_sample_project(project)
+            bad_regex = self._run_cli([str(project), "--exclude-regex", "[unclosed", "--no-ir"], cwd=project)
+            self.assertNotEqual(bad_regex.returncode, 0)
+            self.assertIn("Invalid --exclude-regex", bad_regex.stderr)
+            self.assertNotIn("Traceback", bad_regex.stderr)
+
+            (project / "pyproject.toml").write_text("[project\nbroken = \n", encoding="utf-8")
+            bad_toml = self._run_cli([str(project), "--no-ir"], cwd=project)
+            self.assertNotEqual(bad_toml.returncode, 0)
+            self.assertIn("Unable to parse", bad_toml.stderr)
+            self.assertNotIn("Traceback", bad_toml.stderr)
+
+    def test_nested_entrypoint_ir_metadata_uses_full_module_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            self._write_sample_project(project)
+            sub = project / "src" / "sample_pkg" / "sub"
+            sub.mkdir()
+            (sub / "__init__.py").write_text("", encoding="utf-8")
+            (sub / "app.py").write_text(
+                "from ..worker import work\n\ndef start():\n    return work()\n",
+                encoding="utf-8",
+            )
+            output = project / "bundle.py"
+            result = self._run_cli(
+                [
+                    str(project / "src" / "sample_pkg"),
+                    "--entry-point-module",
+                    "sub/app.py",
+                    "--entry-point-function",
+                    "start",
+                    "--output",
+                    str(output),
+                ],
+                cwd=project,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            entrypoints = json.loads(
+                (project / "src" / "sample_pkg" / ".distillrepo" / "entrypoints.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(entrypoints[0]["module_path"], "sample_pkg.sub.app")
+            self.assertEqual(entrypoints[0]["id"], "symbol:sample_pkg.sub.app.start")
+            self.assertEqual(entrypoints[0]["kind"], "cli_entrypoint")
+            manifest = json.loads(
+                (project / "src" / "sample_pkg" / ".distillrepo" / "manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertIn("ruff", manifest["analysis"]["enabled_enrichers"])
+            self.assertIn("pyright", manifest["analysis"]["enabled_enrichers"])
 
     def test_include_path_bundles_multiple_selected_folders(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -352,10 +447,12 @@ class CliTests(unittest.TestCase):
             self.assertIn("# FILE: scripts/run-dashboard.py", bundle)
 
     def test_version_reports_source_version(self) -> None:
+        from distillrepo import __version__
+
         result = self._run_cli(["--version"], cwd=REPO_ROOT)
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "distillrepo 0.61")
+        self.assertEqual(result.stdout.strip(), f"distillrepo {__version__}")
 
     def _run_cli(self, args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()

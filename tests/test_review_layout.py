@@ -84,11 +84,20 @@ class ReviewLayoutTests(unittest.TestCase):
             self.assertIn("# Start Here", bundle, mode)
             self.assertIn("# Midpoint", bundle, mode)
             self.assertIn("# Closing Index", bundle, mode)
-            self.assertIn("# Review Instructions", bundle, mode)
+            self.assertIn("# Review Notes", bundle, mode)
+            self.assertNotIn("not instructions", bundle, mode)
             self.assertIn("# IMPORTS:", bundle, mode)
             self.assertIn("# SUBSYSTEM: pkg.sub", bundle, mode)
             self.assertEqual(bundle.count("# Repo Map"), 1, mode)
+            self.assertEqual(bundle.count("# Hotspots [HEURISTIC]"), 1, mode)
+            self.assertEqual(bundle.count("# Cycles [OBSERVED]"), 1, mode)
+            self.assertNotIn("# SYMBOLS:", bundle, mode)
             self.assertGreaterEqual(bundle.count("helper.py:helper"), 3, mode)
+            # Midpoint and Closing Index use compact map without full signature pipe
+            midpoint_section = bundle.split("# Midpoint", 1)[1].split("# Files in the center", 1)[0]
+            self.assertNotIn("| def ", midpoint_section, mode)
+            closing_section = bundle.split("# Closing Index", 1)[1].split("# Observations", 1)[0]
+            self.assertNotIn("| def ", closing_section, mode)
 
     def test_plain_concat_stays_source_only(self) -> None:
         bundle = self._bundle("plain_concat")
@@ -101,11 +110,131 @@ class ReviewLayoutTests(unittest.TestCase):
         bundle = self._bundle("full")
         self.assertIn("def helper(value):", bundle)
         self.assertIn("return token", bundle)
-        self.assertIn("# [distill HEURISTIC] pkg.sub:long_fn", bundle)
-        self.assertIn("# [distill OBSERVED] end long_fn:", bundle)
+        self.assertIn("# [distill] pkg.sub:long_fn", bundle)
+        self.assertIn("# [distill] end long_fn:", bundle)
         self.assertIn("user unread on the elif", bundle)
         self.assertIn("Child.save ->", bundle)
         self.assertIn("[import-binding]", bundle)
+        self.assertNotIn("# BRANCHES", bundle)
+        self.assertNotIn("# DYNAMIC", bundle)
+
+    def test_inline_marker_sits_before_decorator_and_tracks_collapsed_blanks(self) -> None:
+        pkg = self.root / "dec" / "pkg"
+        pkg.mkdir(parents=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        lines = [
+            "def decorator(fn):",
+            "    return fn",
+            "",
+            "",
+            "",
+            "",
+            "class Service:",
+            "    @decorator",
+            "    def long_method(self, token, user):",
+            "        if user is None:",
+            "            return 1",
+            "        elif token is None:",
+            "            return 2",
+            "        return token",
+        ]
+        lines.extend("        step = 0" for _ in range(38))
+        (pkg / "cli.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        for mode in ("full", "review"):
+            cfg = Config(
+                package_root=pkg,
+                package_name="pkg",
+                entry_point_module="cli.py",
+                entry_point_function=None,
+                review_mode=mode,
+                use_jedi=False,
+                use_radon=False,
+                use_vulture=False,
+                write_ir=False,
+                analysis_kind="library",
+            )
+            bundle = render_bundle(analyze(cfg))
+            self.assertIn("    # [distill] pkg.cli:Service.long_method", bundle, mode)
+            self.assertIn(
+                "    # [distill] pkg.cli:Service.long_method L9-52 | unread: token unread on the if at L10; user unread on the elif at L12\n    @decorator\n    def long_method",
+                bundle,
+                mode,
+            )
+            self.assertIn("    # [distill] end Service.long_method:", bundle, mode)
+
+    def test_swallowed_exceptions_and_single_file_midpoint_and_fence_escaping(self) -> None:
+        pkg = self.root / "single" / "pkg"
+        pkg.mkdir(parents=True)
+        (pkg / "only.py").write_text(
+            "def main():\n    try:\n        return 1\n    except ValueError:\n        pass\n",
+            encoding="utf-8",
+        )
+        cfg = Config(
+            package_root=pkg,
+            package_name="pkg",
+            entry_point_module="only.py",
+            entry_point_function="main",
+            review_mode="full",
+            use_jedi=False,
+            use_radon=False,
+            use_vulture=False,
+            write_ir=False,
+            analysis_kind="application",
+        )
+        result = analyze(cfg)
+        from distillrepo.models import SupplementalFile
+
+        result.supplemental_files.append(
+            SupplementalFile(
+                path=pkg / "README.md",
+                relative_path="README.md",
+                text="# Title\n\n```python\nprint(1)\n```\n",
+                size_bytes=35,
+                estimated_tokens=9,
+            )
+        )
+        bundle = render_bundle(result)
+        self.assertIn("# SWALLOWED EXCEPTIONS", bundle)
+        self.assertIn("except ValueError swallowed", bundle)
+        self.assertNotIn("# HANDLERS", bundle)
+        self.assertNotIn("# Midpoint", bundle)
+        self.assertIn("````markdown", bundle)
+        self.assertIn("````\n", bundle)
+
+    def test_src_layout_git_mode_groups_subsystems_by_module_not_src_dir(self) -> None:
+        import subprocess
+
+        proj = self.root / "src_proj"
+        pkg = proj / "src" / "myapp"
+        (pkg / "auth").mkdir(parents=True)
+        (pkg / "billing").mkdir(parents=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "cli.py").write_text("from myapp.auth.login import check\ndef main():\n    return check()\n", encoding="utf-8")
+        (pkg / "auth" / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "auth" / "login.py").write_text("def check():\n    return True\n", encoding="utf-8")
+        (pkg / "billing" / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "billing" / "charge.py").write_text("def bill():\n    return 1\n", encoding="utf-8")
+        subprocess.run(["git", "init"], cwd=proj, check=True, capture_output=True)
+        subprocess.run(["git", "add", "src"], cwd=proj, check=True)
+        cfg = Config(
+            package_root=proj,
+            package_name="myapp",
+            module_root=pkg,
+            entry_point_module="",
+            entry_point_function=None,
+            review_mode="full",
+            include_git_tracked=True,
+            use_jedi=False,
+            use_radon=False,
+            use_vulture=False,
+            write_ir=False,
+            analysis_kind="selected_files",
+        )
+        bundle = render_bundle(analyze(cfg))
+        self.assertNotIn("# SUBSYSTEM: myapp.src", bundle)
+        self.assertIn("# SUBSYSTEM: myapp [OBSERVED]", bundle)
+        self.assertIn("# SUBSYSTEM: myapp.auth [OBSERVED]", bundle)
+        self.assertIn("# SUBSYSTEM: myapp.billing [OBSERVED]", bundle)
 
     def test_summary_and_signature_keep_every_symbol(self) -> None:
         functions = {}
