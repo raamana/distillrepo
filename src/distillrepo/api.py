@@ -8,7 +8,7 @@ from .discovery import discover_python_files
 from .enrich import apply_pyright, apply_radon_metrics, apply_ruff, detect_unused_candidates
 from .graphs import build_import_graph, compute_reachability, detect_cycles, order_modules, render_call_graph, render_import_forest, render_import_tree
 from .ir import write_ir_bundle
-from .models import AnalysisResult, Config, FileInfo
+from .models import AnalysisResult, Config, FileInfo, SupplementalFile, WriteOutputs
 from .pack import discover_selected_files
 from .ranking import assign_inclusion_modes, collect_hotspots, generate_observations, score_files
 from .render import render_bundle
@@ -28,8 +28,8 @@ def analyze(config: Config) -> AnalysisResult:
     scores, importance ranking, unused-code candidates, and source inclusion
     choices for the derived review bundle.
     """
-    supplemental_files = []
-    supplemental_skipped = []
+    supplemental_files: list[SupplementalFile] = []
+    supplemental_skipped: list[str] = []
     source_selection = "python discovery"
     if config.include_git_tracked or config.include_paths:
         selected = discover_selected_files(config)
@@ -133,7 +133,7 @@ def bundle(config: Config) -> str:
     return render_bundle(analyze(config))
 
 
-def write_outputs(config: Config) -> dict[str, object]:
+def write_outputs(config: Config) -> WriteOutputs:
     """Write the default bundle and, optionally, the `.distillrepo/` IR.
 
     The single-file bundle is a compressed, review-oriented view.
@@ -148,7 +148,7 @@ def write_outputs(config: Config) -> dict[str, object]:
     bundle_path.parent.mkdir(parents=True, exist_ok=True)
     bundle_path.write_text(bundle_text, encoding="utf-8")
     ir_dir = config.package_root / ".distillrepo" if config.write_ir else None
-    artifacts = write_ir_bundle(result, bundle_path, ir_dir) if ir_dir is not None else []
+    artifacts = write_ir_bundle(result, bundle_path, ir_dir) if ir_dir is not None else {}
     return {
         "result": result,
         "bundle_path": bundle_path,

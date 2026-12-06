@@ -8,40 +8,26 @@ def score_files(files: dict[str, FileInfo], cycles: list[list[str]], entry_modul
     entry_targets = _entry_call_targets(files, entry_module, entry_function)
     for module_path, file_info in files.items():
         score = 0.0
-        reasons: list[str] = []
         if module_path == entry_module:
             score += 8
-            reasons.append("entry module")
         if file_info.depth_from_entry >= 0:
             score += 5
-            if file_info.depth_from_entry == 0:
-                reasons.append("entry path")
-            else:
+            if file_info.depth_from_entry > 0:
                 score += max(0.0, 3.5 - file_info.depth_from_entry)
-                reasons.append("reachable from entry")
         if module_path in cycle_members:
             score += 2.5
-            reasons.append("participates in cycle")
         if module_path in entry_targets:
             score += 4
-            reasons.append("called from entry")
         root_count = len(file_info.reached_by_roots)
         if root_count:
             score += min(root_count * 1.8, 7)
-            reasons.append("review root coverage")
         if root_count >= 2:
             score += min((root_count - 1) * 1.4, 4)
-            reasons.append("shared across roots")
         score += min(file_info.fan_in * 1.5, 8)
         score += min(file_info.max_complexity * 0.7, 10)
         score += min(file_info.sloc / 120, 4)
         score += max(0.0, (70 - file_info.maintainability_index) / 12)
-        if file_info.fan_in >= 3:
-            reasons.append("high fan-in")
-        if file_info.max_complexity >= 10:
-            reasons.append("complexity hotspot")
         file_info.importance_score = round(score, 2)
-        file_info.why_important = sorted(dict.fromkeys(reasons))
 
 
 def collect_hotspots(files: dict[str, FileInfo], threshold: int) -> list[FunctionInfo]:

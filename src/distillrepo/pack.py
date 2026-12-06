@@ -8,22 +8,28 @@ from pathlib import Path
 
 try:
     import tomllib
-except ImportError:
+except ImportError:  # pragma: no cover
     import tomli as tomllib  # type: ignore[no-redef]
 
 from .analysis import estimate_tokens, normalize_source_whitespace
-from .discovery import looks_like_test
+from .discovery import (
+    compile_exclude_regexes,
+    exclude_path_prefixes,
+    looks_like_generated_bundle,
+    looks_like_test,
+    matches_excluded_path,
+)
 from .models import Config, SupplementalFile
 
 
 MAX_TEXT_FILE_BYTES = 1_000_000
+_BINARY_SNIFF_BYTES = 8192
 CODE_OR_CONFIG_SUFFIXES = {
     ".bash",
     ".cfg",
     ".conf",
     ".css",
     ".csv",
-    ".env",
     ".html",
     ".ini",
     ".jinja",
@@ -48,13 +54,17 @@ CODE_OR_CONFIG_SUFFIXES = {
 }
 CODE_OR_CONFIG_FILENAMES = {
     ".dockerignore",
-    ".env",
     ".env.example",
+    ".env.sample",
+    ".env.template",
     ".gitignore",
     "Dockerfile",
     "Makefile",
     "Procfile",
 }
+SECRET_SUFFIXES = {".key", ".p12", ".pem", ".pfx"}
+SECRET_FILENAMES = {".env", "id_dsa", "id_ecdsa", "id_ed25519", "id_rsa"}
+SAFE_ENV_SUFFIXES = (".example", ".sample", ".template")
 SKIP_SUFFIXES = {
     ".a",
     ".class",
@@ -96,26 +106,46 @@ def discover_selected_files(config: Config) -> SelectedFiles:
         selection = "selected paths"
 
     declared_resources = _declared_resource_patterns(selection_root)
+    regexes = compile_exclude_regexes(config.exclude_regexes)
     python_paths: list[Path] = []
     supplemental_files: list[SupplementalFile] = []
     skipped: list[str] = []
     seen: set[Path] = set()
     excluded_tests = 0
     excluded_by_path = 0
-    excluded_prefixes = _exclude_path_prefixes(selection_root, config.exclude_paths)
+    excluded_prefixes = exclude_path_prefixes(selection_root, config.exclude_paths)
     for path in sorted(paths):
-        resolved = path.resolve()
+        if path.is_symlink():
+            try:
+                resolved = path.resolve(strict=True)
+                resolved.relative_to(selection_root)
+            except (OSError, ValueError):
+                try:
+                    raw_rel = path.relative_to(selection_root).as_posix()
+                except ValueError:
+                    raw_rel = path.name
+                skipped.append(f"{raw_rel}: symlink outside root or broken")
+                continue
+        else:
+            resolved = path.resolve()
         if resolved in seen:
             continue
         seen.add(resolved)
-        rel = resolved.relative_to(selection_root).as_posix()
-        if _matches_excluded_path(rel, excluded_prefixes):
+        try:
+            rel = resolved.relative_to(selection_root).as_posix()
+        except ValueError:
+            skipped.append(f"{path.name}: outside selected root")
+            continue
+        if matches_excluded_path(rel, excluded_prefixes):
             excluded_by_path += 1
+            continue
+        if looks_like_generated_bundle(Path(rel)):
+            skipped.append(f"{rel}: generated distillrepo bundle")
             continue
         if config.include_git_tracked and not config.include_tests and looks_like_test(Path(rel)):
             excluded_tests += 1
             continue
-        skip_reason = _skip_reason(resolved, rel, config, declared_resources)
+        skip_reason = _skip_reason(resolved, rel, config, declared_resources, regexes)
         if skip_reason:
             skipped.append(f"{rel}: {skip_reason}")
             continue
@@ -140,25 +170,6 @@ def discover_selected_files(config: Config) -> SelectedFiles:
         supplemental_files=supplemental_files,
         skipped=skipped,
     )
-
-
-def _exclude_path_prefixes(root: Path, exclude_paths: list[Path]) -> list[Path]:
-    prefixes: list[Path] = []
-    resolved_root = root.resolve()
-    for item in exclude_paths:
-        selected = item if item.is_absolute() else resolved_root / item
-        if not selected.exists():
-            raise ValueError(f"Excluded path does not exist: {selected}")
-        try:
-            prefixes.append(selected.resolve().relative_to(resolved_root))
-        except ValueError as exc:
-            raise ValueError(f"Excluded path is outside the selected root: {selected}") from exc
-    return prefixes
-
-
-def _matches_excluded_path(relative_path: str, prefixes: list[Path]) -> bool:
-    relative = Path(relative_path)
-    return any(relative == prefix or prefix in relative.parents for prefix in prefixes)
 
 
 def _git_tracked_paths(root: Path) -> tuple[list[Path], Path]:
@@ -202,9 +213,14 @@ def _selected_paths(root: Path, include_paths: list[Path]) -> list[Path]:
     return paths
 
 
-def _skip_reason(path: Path, relative_path: str, config: Config, declared_resources: set[str]) -> str | None:
+def _skip_reason(
+    path: Path,
+    relative_path: str,
+    config: Config,
+    declared_resources: set[str],
+    regexes: list[re.Pattern[str]],
+) -> str | None:
     parts = set(Path(relative_path).parts)
-    regexes = [re.compile(pattern) for pattern in config.exclude_regexes]
     if not path.exists():
         return "missing from working tree"
     if not path.is_file():
@@ -215,17 +231,28 @@ def _skip_reason(path: Path, relative_path: str, config: Config, declared_resour
         return "excluded glob"
     if any(pattern.search(relative_path) for pattern in regexes):
         return "excluded regex"
+    if _looks_like_secret_file(path):
+        return "sensitive file excluded by default"
+    if path.suffix.lower() in SKIP_SUFFIXES:
+        return "compiled, binary, or cache suffix"
+    if path.stat().st_size > MAX_TEXT_FILE_BYTES:
+        return f"larger than {MAX_TEXT_FILE_BYTES} bytes"
     if config.include_git_tracked:
         return None
     if _is_declared_resource(relative_path, declared_resources):
         return None
-    if path.suffix.lower() in SKIP_SUFFIXES:
-        return "compiled, binary, or cache suffix"
     if not _looks_like_code_or_config(path):
         return "non-code file not declared in pyproject"
-    if path.stat().st_size > MAX_TEXT_FILE_BYTES:
-        return f"larger than {MAX_TEXT_FILE_BYTES} bytes"
     return None
+
+
+def _looks_like_secret_file(path: Path) -> bool:
+    lower_name = path.name.lower()
+    if lower_name in SECRET_FILENAMES:
+        return True
+    if lower_name.startswith(".env.") and not lower_name.endswith(SAFE_ENV_SUFFIXES):
+        return True
+    return path.suffix.lower() in SECRET_SUFFIXES
 
 
 def _looks_like_code_or_config(path: Path) -> bool:
@@ -311,7 +338,14 @@ def _is_declared_resource(relative_path: str, declared_resources: set[str]) -> b
 
 
 def _read_text_file(path: Path, relative_path: str) -> SupplementalFile | None:
-    data = path.read_bytes()
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(_BINARY_SNIFF_BYTES)
+            if b"\0" in head:
+                return None
+            data = head + handle.read()
+    except OSError:
+        return None
     if b"\0" in data:
         return None
     try:

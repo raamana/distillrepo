@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, TypeVar
 
+from .analysis import module_path_for_config
 from .models import AnalysisResult, FileInfo, FunctionInfo
+
+T = TypeVar("T")
 
 
 def write_ir_bundle(result: AnalysisResult, bundle_path: Path, ir_dir: Path) -> dict[str, Path]:
@@ -52,6 +57,8 @@ def write_ir_bundle(result: AnalysisResult, bundle_path: Path, ir_dir: Path) -> 
             "not_reached_from_roots": result.unreachable_count,
             "cycles": len(result.cycles),
             "unused_candidates": len(result.unused_candidates),
+            "supplemental_files": len(result.supplemental_files),
+            "supplemental_skipped": len(result.supplemental_skipped),
             "original_tokens_estimate": original_tokens,
             "bundle_tokens_estimate": bundle_tokens,
             "saved_tokens_estimate": saved_tokens,
@@ -61,6 +68,7 @@ def write_ir_bundle(result: AnalysisResult, bundle_path: Path, ir_dir: Path) -> 
         },
         "analysis": {
             "analysis_kind": result.config.analysis_kind,
+            "source_selection": result.source_selection,
             "root_modules": result.root_modules,
             "root_kinds": result.root_kinds,
             "root_reachability": result.root_reachability,
@@ -71,6 +79,8 @@ def write_ir_bundle(result: AnalysisResult, bundle_path: Path, ir_dir: Path) -> 
                 "jedi": result.config.use_jedi,
                 "radon": result.config.use_radon,
                 "vulture": result.config.use_vulture,
+                "ruff": result.config.use_ruff,
+                "pyright": result.config.use_pyright,
             },
             "heuristic_outputs": [
                 "hotspots",
@@ -96,9 +106,19 @@ def _repo_summary_markdown(result: AnalysisResult) -> str:
     original_tokens = result.original_tokens
     bundle_tokens = result.bundle_tokens
     saved_tokens = max(0, original_tokens - bundle_tokens)
+    overhead_tokens = max(0, bundle_tokens - original_tokens)
     saved_percent = (saved_tokens / original_tokens * 100.0) if original_tokens else 0.0
     retained_percent = (bundle_tokens / original_tokens * 100.0) if original_tokens else 0.0
     compression_ratio = (original_tokens / bundle_tokens) if bundle_tokens else 0.0
+    size_lines = (
+        [f"- Analysis overhead (estimated tokens): +{overhead_tokens:,} ({retained_percent:.1f}% of original)"]
+        if result.config.review_mode == "full" and overhead_tokens
+        else [
+            f"- Saved (estimated tokens): {saved_tokens:,} ({saved_percent:.1f}%)",
+            f"- Retained estimated tokens: {retained_percent:.1f}%",
+            f"- Compression ratio: {compression_ratio:.1f}x" if compression_ratio else "- Compression ratio: n/a",
+        ]
+    )
     lines = [
         "# Repository Summary",
         "",
@@ -121,9 +141,7 @@ def _repo_summary_markdown(result: AnalysisResult) -> str:
         f"- Possible unused symbols: {len(result.unused_candidates)}",
         f"- Original size (estimated tokens): {original_tokens:,}",
         f"- Distilled size (estimated tokens): {bundle_tokens:,}",
-        f"- Saved (estimated tokens): {saved_tokens:,} ({saved_percent:.1f}%)",
-        f"- Retained estimated tokens: {retained_percent:.1f}%",
-        f"- Compression ratio: {compression_ratio:.1f}x" if compression_ratio else "- Compression ratio: n/a",
+        *size_lines,
     ]
     lines.extend([
         "",
@@ -137,11 +155,12 @@ def _repo_summary_markdown(result: AnalysisResult) -> str:
         coverage = result.root_reachability.get(root, 0)
         lines.append(f"- `{root}` ({kind}, reaches {coverage} modules)")
     if result.config.entry_point_function:
+        entry_module = _entry_module_path(result)
         lines.extend(
             [
                 "",
                 "## Key entrypoint",
-                f"- `{result.config.package_name}.{_module_stem(result.config.entry_point_module)}:{result.config.entry_point_function}`",
+                f"- `{entry_module}:{result.config.entry_point_function}`",
             ]
         )
     lines.extend(["", "## Main modules"])
@@ -170,7 +189,7 @@ def _repo_summary_markdown(result: AnalysisResult) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _modules_payload(result: AnalysisResult) -> list[dict]:
+def _modules_payload(result: AnalysisResult) -> list[dict[str, Any]]:
     payload = []
     for module_path in result.ordered_modules:
         file_info = result.files[module_path]
@@ -192,15 +211,25 @@ def _modules_payload(result: AnalysisResult) -> list[dict]:
                 "root_count": len(file_info.reached_by_roots),
                 "importance_score": file_info.importance_score,
                 "inclusion_mode": file_info.inclusion_mode,
+                "findings": [
+                    {
+                        "analyzer": finding.analyzer,
+                        "rule": finding.rule,
+                        "line": finding.line,
+                        "symbol": finding.symbol,
+                        "text": finding.text,
+                    }
+                    for finding in file_info.findings
+                ],
             }
         )
     return payload
 
 
-def _symbols_payload(result: AnalysisResult) -> list[dict]:
+def _symbols_payload(result: AnalysisResult) -> list[dict[str, Any]]:
     unused_ids = {candidate.symbol_id for candidate in result.unused_candidates if candidate.symbol_id}
     called_by_index = _build_called_by_index(result)
-    payload: list[dict] = []
+    payload: list[dict[str, Any]] = []
     for module_path in result.ordered_modules:
         file_info = result.files[module_path]
         for function in sorted(file_info.functions.values(), key=lambda item: (item.lineno, item.qualified_name)):
@@ -223,13 +252,14 @@ def _symbols_payload(result: AnalysisResult) -> list[dict]:
                         if resolved.target_module_path and resolved.target_qualified_name
                     ],
                     "called_by": sorted(called_by_index.get(symbol_id, [])),
+                    "swallowed_handlers": list(function.swallowed_handlers),
                 }
             )
     return payload
 
 
-def _relationships_payload(result: AnalysisResult) -> dict[str, list[dict]]:
-    edges: list[dict] = []
+def _relationships_payload(result: AnalysisResult) -> dict[str, list[dict[str, Any]]]:
+    edges: list[dict[str, Any]] = []
     for module_path, file_info in result.files.items():
         for dep in file_info.imports:
             edges.append({"type": "imports", "from": f"module:{module_path}", "to": f"module:{dep}"})
@@ -249,7 +279,7 @@ def _relationships_payload(result: AnalysisResult) -> dict[str, list[dict]]:
     return {"edges": edges}
 
 
-def _entrypoints_payload(result: AnalysisResult) -> list[dict]:
+def _entrypoints_payload(result: AnalysisResult) -> list[dict[str, Any]]:
     if not result.config.entry_point_function:
         return [
             {
@@ -262,25 +292,24 @@ def _entrypoints_payload(result: AnalysisResult) -> list[dict]:
             }
             for root in result.root_modules
         ]
+    entry_module = _entry_module_path(result)
+    coverage = result.root_reachability.get(entry_module, 0)
     return [
         {
-            "id": f"symbol:{result.config.package_name}.{_module_stem(result.config.entry_point_module)}.{result.config.entry_point_function}",
-            "kind": result.root_kinds.get(result.root_modules[0], "cli_entrypoint"),
+            "id": f"symbol:{entry_module}.{result.config.entry_point_function}",
+            "kind": result.root_kinds.get(entry_module, "cli_entrypoint"),
             "reason": "Configured or inferred entrypoint within review root set",
-            "module_path": result.config.entry_point_module,
+            "module_path": entry_module,
+            "relative_path": result.config.entry_point_module,
             "function": result.config.entry_point_function,
-            "coverage": result.root_reachability.get(result.root_modules[0], 0) if result.root_modules else 0,
-            "coverage_ratio": round(
-                (result.root_reachability.get(result.root_modules[0], 0) if result.root_modules else 0)
-                / max(1, len(result.files)),
-                3,
-            ),
+            "coverage": coverage,
+            "coverage_ratio": round(coverage / max(1, len(result.files)), 3),
         }
     ]
 
 
-def _chunks_payload(result: AnalysisResult) -> list[dict]:
-    chunks: list[dict] = []
+def _chunks_payload(result: AnalysisResult) -> list[dict[str, Any]]:
+    chunks: list[dict[str, Any]] = []
     module_limit = None if result.config.review_mode == "full" else 8
     function_limit = None if result.config.review_mode == "full" else 6
     for index, file_info in enumerate(_top_modules(result, module_limit), start=1):
@@ -298,22 +327,22 @@ def _chunks_payload(result: AnalysisResult) -> list[dict]:
     return chunks
 
 
-def _hotspots_payload(result: AnalysisResult) -> list[dict]:
-    payload = []
+def _hotspots_payload(result: AnalysisResult) -> list[dict[str, Any]]:
+    payload: list[dict[str, Any]] = []
     for hotspot in _bounded(result, result.hotspots, 20):
         payload.append(
             {
                 "target": _symbol_id(hotspot),
-                "score": round(min(1.0, hotspot.cyclomatic_complexity / max(1, result.config.complexity_hotspot_threshold * 2)), 2),
+                "score": hotspot.hotspot_score,
                 "reasons": ["high complexity"],
                 "complexity": hotspot.cyclomatic_complexity,
-                "path": next(file_info.relative_path for file_info in result.files.values() if file_info.module_path == hotspot.module_path),
+                "path": result.files[hotspot.module_path].relative_path,
             }
         )
     return payload
 
 
-def _unused_candidates_payload(result: AnalysisResult) -> list[dict]:
+def _unused_candidates_payload(result: AnalysisResult) -> list[dict[str, Any]]:
     return [
         {
             "name": candidate.name,
@@ -351,7 +380,8 @@ def _module_tags(file_info: FileInfo, result: AnalysisResult) -> list[str]:
 
 def _function_tags(function: FunctionInfo, result: AnalysisResult, possibly_unused: bool) -> list[str]:
     tags: list[str] = []
-    if result.config.entry_point_function and function.module_path == f"{result.config.package_name}.{_module_stem(result.config.entry_point_module)}" and (
+    entry_module = _entry_module_path(result)
+    if result.config.entry_point_function and function.module_path == entry_module and (
         function.qualified_name == result.config.entry_point_function or function.name == result.config.entry_point_function
     ):
         tags.append("entrypoint")
@@ -393,7 +423,7 @@ def _exported_symbols(file_info: FileInfo) -> list[str]:
     return [f"{file_info.module_path}.{function.qualified_name}" for function in file_info.functions.values() if not function.name.startswith("_")]
 
 
-def _bounded(result: AnalysisResult, items, limit: int) -> list:
+def _bounded(result: AnalysisResult, items: Iterable[T], limit: int) -> list[T]:
     values = list(items)
     if result.config.review_mode == "full":
         return values
@@ -425,9 +455,10 @@ def _chunk_summary(file_info: FileInfo) -> str:
     )
 
 
-def _module_stem(relative_module_path: str) -> str:
-    path = Path(relative_module_path)
-    return "__init__" if path.name == "__init__.py" else path.stem
+def _entry_module_path(result: AnalysisResult) -> str:
+    if not result.config.entry_point_module:
+        return ""
+    return module_path_for_config(Path(result.config.entry_point_module), result.config)
 
 
 def _short_text(text: str | None, limit: int = 160) -> str | None:

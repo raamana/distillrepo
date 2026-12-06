@@ -14,15 +14,17 @@ import ast
 import sys
 import warnings
 from pathlib import Path
+from typing import Any
 
 try:
     import tomllib
-except ImportError:
+except ImportError:  # pragma: no cover
     import tomli as tomllib  # type: ignore[no-redef]
 
 from . import __version__
 from .api import write_outputs
-from .models import Config
+from .discovery import exclude_path_prefixes
+from .models import AnalysisResult, Config
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -118,7 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=[],
         metavar="PATH",
-        help="With --git, skip these tracked files or directories and anything under them.",
+        help="Skip these files or directories (and anything under them) across all discovery modes.",
     )
     parser.add_argument(
         "--no-jedi",
@@ -167,8 +169,6 @@ def main() -> int:
         args.review_mode = "full" if no_arg_invocation or args.git or args.include_path else "review"
     if args.git and args.include_path:
         parser.error("Choose either --git or --include-path.")
-    if args.exclude_paths and not args.git:
-        parser.error("--exclude-paths requires --git.")
     if (args.git or args.include_path) and args.entry_point_function and not args.entry_point_module:
         parser.error("--entry-point-function requires --entry-point-module with file selection.")
 
@@ -192,7 +192,7 @@ def main() -> int:
         pack_mode = args.git or args.include_path
         default_excludes = Config.__dataclass_fields__["exclude_dirs"].default_factory()
 
-        package_root = _infer_package_root(project_input, project_root, pyproject, script_target)
+        package_root = _infer_package_root(project_input, project_root, pyproject, script_target, default_excludes)
         package_name = package_root.name
         analysis_kind = "application" if script_target is not None else "library"
         analysis_root = project_input if pack_mode else package_root
@@ -219,6 +219,9 @@ def main() -> int:
             entry_point_function = args.entry_point_function or _infer_entry_point_function(
                 entry_module_path, script_target, analysis_kind
             )
+        resolved_exclude_paths = exclude_path_prefixes(
+            analysis_root, list(args.exclude_paths), fallback_root=project_input
+        )
 
         if args.output:
             output_path = args.output.resolve()
@@ -247,7 +250,7 @@ def main() -> int:
             include_tests=args.include_tests,
             include_git_tracked=args.git,
             include_paths=list(args.include_path),
-            exclude_paths=list(args.exclude_paths),
+            exclude_paths=resolved_exclude_paths,
             max_tokens=args.max_tokens,
             max_chars=args.max_chars,
             max_lines=args.max_lines,
@@ -282,18 +285,28 @@ def _find_project_root(path: Path) -> Path | None:
     return None
 
 
-def _load_pyproject(project_root: Path) -> dict:
-    return tomllib.loads((project_root / "pyproject.toml").read_text(encoding="utf-8"))
+def _load_pyproject(project_root: Path) -> dict[str, Any]:
+    pyproject_path = project_root / "pyproject.toml"
+    try:
+        return tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"Unable to parse {pyproject_path}: {exc}") from exc
 
 
-def _infer_package_root(project_input: Path, project_root: Path | None, pyproject: dict, script_target: str | None) -> Path:
+def _infer_package_root(
+    project_input: Path,
+    project_root: Path | None,
+    pyproject: dict[str, Any],
+    script_target: str | None,
+    exclude_dirs: set[str] | None = None,
+) -> Path:
     search_root = project_root or project_input
     if (project_input / "__init__.py").is_file():
         return project_input
 
     if script_target:
         module_name, _, _ = script_target.partition(":")
-        match = _find_module_file(search_root, module_name)
+        match = _find_module_file(search_root, module_name, exclude_dirs or set())
         if match is not None:
             return _package_root_from_module_file(match, module_name)
 
@@ -332,7 +345,7 @@ def _infer_package_root(project_input: Path, project_root: Path | None, pyprojec
 
 
 def _infer_entry_point_module(
-    package_root: Path, package_name: str, pyproject: dict, script_target: str | None, analysis_kind: str
+    package_root: Path, package_name: str, pyproject: dict[str, Any], script_target: str | None, analysis_kind: str
 ) -> str:
     if script_target is not None:
         module_name, _, _ = script_target.partition(":")
@@ -398,8 +411,11 @@ def _infer_entry_point_function(entry_module_path: Path, script_target: str | No
         callable_name = callable_path.split(".")[-1]
         if callable_name:
             return callable_name
-    source = entry_module_path.read_text(encoding="utf-8")
-    tree = ast.parse(source, filename=str(entry_module_path))
+    try:
+        source = entry_module_path.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(entry_module_path))
+    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+        raise ValueError(f"Unable to parse inferred entry module {entry_module_path}: {exc}") from exc
     top_level_names = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -412,7 +428,7 @@ def _infer_entry_point_function(entry_module_path: Path, script_target: str | No
     raise ValueError(f"No top-level functions found in inferred entry module: {entry_module_path}")
 
 
-def _infer_script_target(pyproject: dict, package_name: str) -> str | None:
+def _infer_script_target(pyproject: dict[str, Any], package_name: str) -> str | None:
     project = pyproject.get("project", {})
     scripts = project.get("scripts")
     if not isinstance(scripts, dict) or not scripts:
@@ -441,15 +457,18 @@ def _module_name_candidates(module_name: str, package_name: str) -> list[str]:
     return [f"{rel}.py", f"{rel}/__init__.py"]
 
 
-def _find_module_file(project_root: Path, module_name: str) -> Path | None:
+def _find_module_file(project_root: Path, module_name: str, exclude_dirs: set[str] | None = None) -> Path | None:
     module_parts = module_name.split(".")
     suffixes = [
         Path(*module_parts).with_suffix(".py"),
         Path(*module_parts) / "__init__.py",
     ]
+    skipped_dirs = exclude_dirs or set()
     matches: list[Path] = []
     for path in project_root.rglob("*.py"):
         rel = path.relative_to(project_root)
+        if skipped_dirs and (set(rel.parts) & skipped_dirs):
+            continue
         for suffix in suffixes:
             if len(rel.parts) >= len(suffix.parts) and rel.parts[-len(suffix.parts) :] == suffix.parts:
                 matches.append(path)
@@ -460,7 +479,7 @@ def _find_module_file(project_root: Path, module_name: str) -> Path | None:
     return None
 
 
-def _hatch_package_candidates(project_root: Path, pyproject: dict) -> list[Path]:
+def _hatch_package_candidates(project_root: Path, pyproject: dict[str, Any]) -> list[Path]:
     tool = pyproject.get("tool", {})
     hatch = tool.get("hatch", {}) if isinstance(tool, dict) else {}
     build = hatch.get("build", {}) if isinstance(hatch, dict) else {}
@@ -478,7 +497,7 @@ def _hatch_package_candidates(project_root: Path, pyproject: dict) -> list[Path]
 
 def _package_root_from_module_file(module_file: Path, module_name: str) -> Path:
     top_package = module_name.split(".")[0]
-    current = module_file.parent if module_file.name != "__init__.py" else module_file.parent
+    current = module_file.parent
     while current.name != top_package and current.parent != current:
         current = current.parent
     return current
@@ -490,7 +509,7 @@ def _date_label() -> str:
     return datetime.now().strftime("%b%d%Y")
 
 
-def _print_summary(result, bundle_path: Path, ir_dir: Path | None) -> None:
+def _print_summary(result: AnalysisResult, bundle_path: Path, ir_dir: Path | None) -> None:
     original_tokens = result.original_tokens
     bundle_tokens = result.bundle_tokens
     saved_tokens = max(0, original_tokens - bundle_tokens)

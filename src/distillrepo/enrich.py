@@ -34,17 +34,6 @@ def apply_radon_metrics(files: dict[str, FileInfo], config: Config) -> list[str]
         for qualified_name, function in file_info.functions.items():
             if qualified_name in complexity_by_name:
                 function.cyclomatic_complexity = complexity_by_name[qualified_name]
-            else:
-                fallback = next(
-                    (
-                        complexity
-                        for name, complexity in complexity_by_name.items()
-                        if name.endswith(f".{function.name}") or name == function.name
-                    ),
-                    None,
-                )
-                if fallback is not None:
-                    function.cyclomatic_complexity = fallback
         try:
             file_info.maintainability_index = round(float(mi_visit(file_info.source, multi=True)), 1)
         except Exception:
@@ -94,7 +83,6 @@ def detect_unused_candidates(files: dict[str, FileInfo], config: Config) -> tupl
 def _recompute_file_metrics(file_info: FileInfo) -> None:
     complexities = [function.cyclomatic_complexity for function in file_info.functions.values()]
     if complexities:
-        file_info.avg_complexity = sum(complexities) / len(complexities)
         file_info.max_complexity = max(complexities)
         for function in sorted(file_info.functions.values(), key=lambda item: (item.lineno, item.qualified_name)):
             if function.cyclomatic_complexity == file_info.max_complexity:
@@ -111,111 +99,129 @@ def _match_symbol(file_info: FileInfo, name: str, lineno: int) -> tuple[str | No
 
 
 _RUFF_SELECT = "F,B,S,BLE,TRY002,TRY003,TRY201,TRY300,TRY301,TRY400,TRY401,ASYNC"
+_SUBPROCESS_TIMEOUT_SECONDS = 60
+_TOOL_BATCH_SIZE = 200
+
+
+def _batched_paths(files: dict[str, FileInfo]) -> list[list[str]]:
+    ordered = [str(file_info.path) for file_info in sorted(files.values(), key=lambda item: item.relative_path)]
+    return [ordered[idx : idx + _TOOL_BATCH_SIZE] for idx in range(0, len(ordered), _TOOL_BATCH_SIZE)]
 
 
 def apply_ruff(files: dict[str, FileInfo], config: Config) -> list[str]:
-    if not config.use_ruff:
+    if not config.use_ruff or not files:
         return []
     binary = shutil.which("ruff")
     if binary is None:
         return ["Ruff unavailable; rule findings were not added."]
-    completed = subprocess.run(
-        [
-            binary,
-            "check",
-            "--output-format",
-            "json",
-            "--select",
-            _RUFF_SELECT,
-            "--exit-zero",
-            str(config.package_root),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if completed.returncode not in {0, 1} or not completed.stdout.strip():
+    by_path = {_resolved(file_info.path): file_info for file_info in files.values()}
+    for batch in _batched_paths(files):
+        try:
+            completed = subprocess.run(
+                [
+                    binary,
+                    "check",
+                    "--output-format",
+                    "json",
+                    "--select",
+                    _RUFF_SELECT,
+                    "--exit-zero",
+                    *batch,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            return [f"Ruff timed out after {_SUBPROCESS_TIMEOUT_SECONDS}s; rule findings were not added."]
         if completed.returncode not in {0, 1}:
             return [f"Ruff failed ({completed.returncode}); rule findings were not added."]
-        return []
-    try:
-        payload = json.loads(completed.stdout)
-    except json.JSONDecodeError:
-        return ["Ruff returned unreadable JSON; rule findings were not added."]
-    by_path = {_resolved(file_info.path): file_info for file_info in files.values()}
-    for item in payload if isinstance(payload, list) else []:
-        path = _resolved(Path(str(item.get("filename", ""))))
-        file_info = by_path.get(path)
-        if file_info is None:
+        if not completed.stdout.strip():
             continue
-        location = item.get("location") or {}
-        line = int(location.get("row") or 1)
-        rule = str(item.get("code") or "")
-        text = str(item.get("message") or "").strip()
-        file_info.findings.append(
-            Finding(
-                path=file_info.relative_path,
-                line=line,
-                symbol=_symbol_at_line(file_info, line),
-                analyzer="ruff",
-                rule=rule,
-                text=text,
-                evidence="STATIC",
+        try:
+            payload = json.loads(completed.stdout)
+        except json.JSONDecodeError:
+            return ["Ruff returned unreadable JSON; rule findings were not added."]
+        for item in payload if isinstance(payload, list) else []:
+            path = _resolved(Path(str(item.get("filename", ""))))
+            file_info = by_path.get(path)
+            if file_info is None:
+                continue
+            location = item.get("location") or {}
+            line = int(location.get("row") or 1)
+            rule = str(item.get("code") or "")
+            text = str(item.get("message") or "").strip()
+            file_info.findings.append(
+                Finding(
+                    path=file_info.relative_path,
+                    line=line,
+                    symbol=_symbol_at_line(file_info, line),
+                    analyzer="ruff",
+                    rule=rule,
+                    text=text,
+                    evidence="STATIC",
+                )
             )
-        )
     for file_info in files.values():
         file_info.findings.sort(key=lambda item: (item.line, item.rule, item.text))
     return []
 
 
 def apply_pyright(files: dict[str, FileInfo], config: Config) -> tuple[list[str], str]:
-    if not config.use_pyright:
+    if not config.use_pyright or not files:
         return [], ""
     binary = shutil.which("basedpyright") or shutil.which("pyright")
     if binary is None:
         return ["Pyright unavailable; semantic diagnostics were not added. Reference counts stay name-based."], ""
-    completed = subprocess.run(
-        [binary, "--outputjson", str(config.package_root)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    raw = completed.stdout.strip() or completed.stderr.strip()
-    try:
-        payload = json.loads(completed.stdout or "{}")
-    except json.JSONDecodeError:
-        return [f"{Path(binary).name} returned unreadable JSON; semantic diagnostics were not added."], ""
-    diagnostics = payload.get("generalDiagnostics") or []
     by_path = {_resolved(file_info.path): file_info for file_info in files.values()}
+    matched_diagnostics = 0
     missing_imports = 0
-    for item in diagnostics:
-        message = str(item.get("message") or "").strip()
-        if "import" in message.lower() and "could not" in message.lower():
-            missing_imports += 1
-        path = _resolved(Path(str(item.get("file") or "")))
-        file_info = by_path.get(path)
-        if file_info is None:
-            continue
-        start = (item.get("range") or {}).get("start") or {}
-        line = int(start.get("line") or 0) + 1
-        rule = str(item.get("rule") or item.get("severity") or "diagnostic")
-        file_info.findings.append(
-            Finding(
-                path=file_info.relative_path,
-                line=line,
-                symbol=_symbol_at_line(file_info, line),
-                analyzer=Path(binary).name,
-                rule=rule,
-                text=message,
-                evidence="STATIC",
+    for batch in _batched_paths(files):
+        try:
+            completed = subprocess.run(
+                [binary, "--outputjson", *batch],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=_SUBPROCESS_TIMEOUT_SECONDS,
             )
-        )
+        except subprocess.TimeoutExpired:
+            return [f"{Path(binary).name} timed out after {_SUBPROCESS_TIMEOUT_SECONDS}s; semantic diagnostics were not added."], ""
+        try:
+            payload = json.loads(completed.stdout or "{}")
+        except json.JSONDecodeError:
+            return [f"{Path(binary).name} returned unreadable JSON; semantic diagnostics were not added."], ""
+        diagnostics = payload.get("generalDiagnostics") or []
+        for item in diagnostics:
+            path = _resolved(Path(str(item.get("file") or "")))
+            file_info = by_path.get(path)
+            if file_info is None:
+                continue
+            matched_diagnostics += 1
+            message = str(item.get("message") or "").strip()
+            if "import" in message.lower() and "could not" in message.lower():
+                missing_imports += 1
+            start = (item.get("range") or {}).get("start") or {}
+            line = int(start.get("line") or 0) + 1
+            rule = str(item.get("rule") or item.get("severity") or "diagnostic")
+            file_info.findings.append(
+                Finding(
+                    path=file_info.relative_path,
+                    line=line,
+                    symbol=_symbol_at_line(file_info, line),
+                    analyzer=Path(binary).name,
+                    rule=rule,
+                    text=message,
+                    evidence="STATIC",
+                )
+            )
     for file_info in files.values():
         file_info.findings.sort(key=lambda item: (item.analyzer, item.line, item.rule, item.text))
     version = _tool_version(binary)
     note = (
         f"Semantic index: {Path(binary).name} {version}. "
-        f"Diagnostics: {len(diagnostics)}. Missing-import diagnostics: {missing_imports}. "
+        f"Diagnostics: {matched_diagnostics}. Missing-import diagnostics: {missing_imports}. "
         "Reference counts remain name-based."
     )
     return [], note
@@ -230,7 +236,8 @@ def _resolved(path: Path) -> str:
 
 def _symbol_at_line(file_info: FileInfo, line: int) -> str:
     for function in file_info.functions.values():
-        if function.lineno <= line <= function.end_lineno:
+        start = function.decorator_lineno if function.decorator_lineno is not None else function.lineno
+        if start <= line <= function.end_lineno:
             return function.qualified_name
     for qualified, (start, end) in file_info.class_spans.items():
         if start <= line <= end:
@@ -239,7 +246,12 @@ def _symbol_at_line(file_info: FileInfo, line: int) -> str:
 
 
 def _tool_version(binary: str) -> str:
-    completed = subprocess.run([binary, "--version"], capture_output=True, text=True, check=False)
+    try:
+        completed = subprocess.run(
+            [binary, "--version"], capture_output=True, text=True, check=False, timeout=10
+        )
+    except subprocess.TimeoutExpired:
+        return "unknown"
     text = (completed.stdout or completed.stderr).strip().splitlines()
     return text[0] if text else "unknown"
 
