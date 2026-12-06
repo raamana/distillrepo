@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypedDict
 
 
 @dataclass(slots=True)
@@ -9,9 +10,8 @@ class CallSite:
     raw_name: str
     lineno: int
     col_offset: int
-    end_lineno: int | None = None
-    end_col_offset: int | None = None
-    expr_text: str | None = None
+    target_lineno: int | None = None
+    target_col_offset: int | None = None
 
 
 @dataclass(slots=True)
@@ -34,6 +34,7 @@ class FunctionInfo:
     is_method: bool
     class_name: str | None
     docstring: str | None
+    decorator_lineno: int | None = None
     decorators: list[str] = field(default_factory=list)
     is_async: bool = False
     raw_calls: list[str] = field(default_factory=list)
@@ -44,10 +45,9 @@ class FunctionInfo:
     signature_text: str | None = None
     raises: list[str] = field(default_factory=list)
     handlers: list[str] = field(default_factory=list)
-    dynamic_uses: list[str] = field(default_factory=list)
+    swallowed_handlers: list[str] = field(default_factory=list)
     declared_globals: list[str] = field(default_factory=list)
     declared_nonlocals: list[str] = field(default_factory=list)
-    branches: list[tuple[int, str, str]] = field(default_factory=list)
     unread_notes: list[str] = field(default_factory=list)
     overrides: list[str] = field(default_factory=list)
     cross_file_refs: int = 0
@@ -95,7 +95,6 @@ class FileInfo:
     imported_by: list[str] = field(default_factory=list)
     import_bindings: dict[str, str] = field(default_factory=dict)
     class_bases: dict[str, list[str]] = field(default_factory=dict)
-    avg_complexity: float = 0.0
     max_complexity: int = 0
     max_complexity_func: str = ""
     maintainability_index: float = 100.0
@@ -106,12 +105,12 @@ class FileInfo:
     importance_score: float = 0.0
     inclusion_mode: str = "full"
     estimated_tokens: int = 0
-    why_important: list[str] = field(default_factory=list)
     parse_error: str | None = None
     referenced_names: set[str] = field(default_factory=set)
     class_spans: dict[str, tuple[int, int]] = field(default_factory=dict)
     class_ref_counts: dict[str, int] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
+    is_package: bool = False
 
 
 @dataclass(slots=True)
@@ -195,3 +194,10 @@ class AnalysisResult:
     source_selection: str = "python discovery"
     supplemental_files: list[SupplementalFile] = field(default_factory=list)
     supplemental_skipped: list[str] = field(default_factory=list)
+
+
+class WriteOutputs(TypedDict):
+    result: AnalysisResult
+    bundle_path: Path
+    ir_dir: Path | None
+    artifacts: dict[str, Path]

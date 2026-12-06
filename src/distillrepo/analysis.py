@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import re
+import tokenize
 from pathlib import Path
 
 from .models import CallSite, Config, FileInfo, FunctionInfo
@@ -12,7 +13,13 @@ def analyze_files(paths: list[Path], config: Config) -> dict[str, FileInfo]:
     files: dict[str, FileInfo] = {}
     for path in paths:
         file_info = _analyze_file(path, config)
-        files[file_info.module_path] = file_info
+        module_path = file_info.module_path
+        if module_path in files:
+            module_path = f"{module_path}@{file_info.relative_path}"
+            file_info.module_path = module_path
+            for function in file_info.functions.values():
+                function.module_path = module_path
+        files[module_path] = file_info
 
     known_modules = set(files)
     for file_info in files.values():
@@ -27,13 +34,31 @@ def analyze_files(paths: list[Path], config: Config) -> dict[str, FileInfo]:
     return files
 
 
+def _read_python_source(path: Path) -> tuple[str, str | None]:
+    try:
+        return path.read_text(encoding="utf-8"), None
+    except UnicodeDecodeError:
+        try:
+            with tokenize.open(path) as handle:
+                return handle.read(), None
+        except (OSError, SyntaxError, UnicodeDecodeError) as error:
+            return "", f"Encoding error: {error}"
+    except OSError as error:
+        return "", f"Read error: {error}"
+
+
 def _analyze_file(path: Path, config: Config) -> FileInfo:
-    source = path.read_text(encoding="utf-8")
+    source, read_error = _read_python_source(path)
     cleaned_source = clean_source(source, config.header_strip_pattern)
-    rel = path.resolve().relative_to(config.package_root.resolve())
+    resolved_path = path.resolve()
+    root = config.package_root.resolve()
+    try:
+        rel = resolved_path.relative_to(root)
+    except ValueError:
+        rel = Path(path.name)
     module_path = module_path_for_config(rel, config)
     file_info = FileInfo(
-        path=path.resolve(),
+        path=resolved_path,
         relative_path=rel.as_posix(),
         module_path=module_path,
         source=source,
@@ -41,7 +66,12 @@ def _analyze_file(path: Path, config: Config) -> FileInfo:
         lines=len(source.splitlines()),
         sloc=count_sloc(source),
         module_docstring=None,
+        is_package=(path.name == "__init__.py"),
     )
+    if read_error is not None:
+        file_info.parse_error = read_error
+        file_info.maintainability_index = 0.0
+        return file_info
 
     try:
         tree = ast.parse(source, filename=str(path))
@@ -64,6 +94,7 @@ class ModuleAnalyzer(ast.NodeVisitor):
     def __init__(self, file_info: FileInfo) -> None:
         self.file_info = file_info
         self.module_path = file_info.module_path
+        self.source_lines = file_info.source.splitlines()
         self.class_stack: list[str] = []
 
     def visit_Import(self, node: ast.Import) -> None:
@@ -74,7 +105,9 @@ class ModuleAnalyzer(ast.NodeVisitor):
             self.file_info.import_bindings[local_name] = target
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        base_module = resolve_import_from(self.module_path, node.level, node.module)
+        base_module = resolve_import_from(
+            self.module_path, node.level, node.module, is_package=self.file_info.is_package
+        )
         if base_module:
             self.file_info.imports.append(base_module)
         for alias in node.names:
@@ -87,14 +120,23 @@ class ModuleAnalyzer(ast.NodeVisitor):
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         qualified = ".".join([*self.class_stack, node.name])
-        self.file_info.classes.append(node.name)
-        self.file_info.class_bases[node.name] = [safe_unparse(base) for base in node.bases]
-        self.file_info.class_spans[qualified] = (node.lineno, getattr(node, "end_lineno", node.lineno) or node.lineno)
+        self.file_info.classes.append(qualified)
+        self.file_info.class_bases[qualified] = [safe_unparse(base) for base in node.bases]
+        self.file_info.class_spans[qualified] = (
+            node.lineno,
+            getattr(node, "end_lineno", None) or node.lineno,
+        )
         self.class_stack.append(node.name)
-        for child in node.body:
+        self._visit_class_body(node.body)
+        self.class_stack.pop()
+
+    def _visit_class_body(self, statements: list[ast.stmt]) -> None:
+        for child in statements:
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 self.visit(child)
-        self.class_stack.pop()
+            elif isinstance(child, ast.If):
+                self._visit_class_body(child.body)
+                self._visit_class_body(child.orelse)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._record_function(node)
@@ -103,25 +145,27 @@ class ModuleAnalyzer(ast.NodeVisitor):
         self._record_function(node)
 
     def _record_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        class_name = self.class_stack[-1] if self.class_stack else None
+        class_name = ".".join(self.class_stack) if self.class_stack else None
         qualified_name = f"{class_name}.{node.name}" if class_name else node.name
+        decorator_lineno = min((d.lineno for d in node.decorator_list), default=node.lineno)
         function = FunctionInfo(
             name=node.name,
             qualified_name=qualified_name,
             file_path=self.file_info.path,
             module_path=self.module_path,
             lineno=node.lineno,
-            end_lineno=getattr(node, "end_lineno", node.lineno),
+            end_lineno=getattr(node, "end_lineno", None) or node.lineno,
             is_method=class_name is not None,
             class_name=class_name,
             docstring=ast.get_docstring(node),
+            decorator_lineno=decorator_lineno,
             decorators=[safe_unparse(item) for item in node.decorator_list],
             is_async=isinstance(node, ast.AsyncFunctionDef),
             signature_text=render_signature(node, class_name),
         )
-        collector = FunctionCallCollector()
+        collector = FunctionCallCollector(self.source_lines)
         for child in node.body:
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
             collector.visit(child)
         function.call_sites = collector.calls
@@ -132,22 +176,45 @@ class ModuleAnalyzer(ast.NodeVisitor):
 
 
 class FunctionCallCollector(ast.NodeVisitor):
-    def __init__(self) -> None:
+    def __init__(self, source_lines: list[str] | None = None) -> None:
         self.calls: list[CallSite] = []
+        self.source_lines = source_lines or []
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        return
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        return
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        return
 
     def visit_Call(self, node: ast.Call) -> None:
         expr = node.func
+        target_lineno = getattr(expr, "lineno", node.lineno)
+        raw_col = getattr(expr, "col_offset", node.col_offset)
+        if isinstance(expr, ast.Attribute) and expr.end_lineno is not None and expr.end_col_offset is not None:
+            target_lineno = expr.end_lineno
+            end_char = self._byte_col_to_char_col(target_lineno, expr.end_col_offset)
+            target_col_offset = max(0, end_char - len(expr.attr))
+        else:
+            target_col_offset = self._byte_col_to_char_col(target_lineno, raw_col)
         self.calls.append(
             CallSite(
                 raw_name=call_name(expr),
                 lineno=getattr(expr, "lineno", node.lineno),
                 col_offset=getattr(expr, "col_offset", node.col_offset),
-                end_lineno=getattr(expr, "end_lineno", getattr(node, "end_lineno", None)),
-                end_col_offset=getattr(expr, "end_col_offset", getattr(node, "end_col_offset", None)),
-                expr_text=safe_unparse(expr),
+                target_lineno=target_lineno,
+                target_col_offset=target_col_offset,
             )
         )
         self.generic_visit(node)
+
+    def _byte_col_to_char_col(self, lineno: int, byte_offset: int) -> int:
+        if 1 <= lineno <= len(self.source_lines):
+            raw = self.source_lines[lineno - 1].encode("utf-8")
+            return len(raw[:byte_offset].decode("utf-8", errors="ignore"))
+        return byte_offset
 
 
 def module_path_for_file(relative_path: Path, package_name: str) -> str:
@@ -158,7 +225,8 @@ def module_path_for_file(relative_path: Path, package_name: str) -> str:
         module_parts = parts[:-1] + [relative_path.stem]
     if package_name:
         return ".".join([package_name, *module_parts]).rstrip(".")
-    return ".".join(module_parts).rstrip(".")
+    joined = ".".join(module_parts).rstrip(".")
+    return joined or "__init__"
 
 
 def module_path_for_config(relative_path: Path, config: Config) -> str:
@@ -182,14 +250,40 @@ def _relative_to(path: Path, root: Path) -> Path | None:
 
 
 def clean_source(source: str, header_pattern: str) -> str:
+    lines, _ = clean_source_with_map(source, header_pattern)
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def clean_source_with_map(
+    source: str, header_pattern: str, max_blank_run: int = 2
+) -> tuple[list[str], dict[int, int]]:
     pattern = re.compile(header_pattern)
-    lines = source.splitlines()
+    raw_lines = source.splitlines()
     index = 0
-    while index < len(lines) and pattern.match(lines[index]):
+    while index < len(raw_lines) and pattern.match(raw_lines[index]):
         index += 1
-    while index < len(lines) and not lines[index].strip():
+    while index < len(raw_lines) and not raw_lines[index].strip():
         index += 1
-    return normalize_source_whitespace(lines[index:])
+    normalized: list[str] = []
+    line_map: dict[int, int] = {}
+    blank_run = 0
+    for offset in range(index, len(raw_lines)):
+        orig_lineno = offset + 1
+        stripped_line = raw_lines[offset].rstrip()
+        if stripped_line:
+            line_map[orig_lineno] = len(normalized)
+            normalized.append(stripped_line)
+            blank_run = 0
+            continue
+        blank_run += 1
+        if blank_run <= max_blank_run:
+            line_map[orig_lineno] = len(normalized)
+            normalized.append("")
+    while normalized and not normalized[-1]:
+        removed_index = len(normalized) - 1
+        normalized.pop()
+        line_map = {k: v for k, v in line_map.items() if v != removed_index}
+    return normalized, line_map
 
 
 def normalize_source_whitespace(lines: list[str], max_blank_run: int = 2) -> str:
@@ -219,10 +313,17 @@ def count_sloc(source: str) -> int:
     return total
 
 
-def resolve_import_from(module_path: str, level: int, module: str | None) -> str | None:
+def resolve_import_from(
+    module_path: str, level: int, module: str | None, *, is_package: bool = False
+) -> str | None:
     if level == 0:
         return module
-    package_context = module_path if module_path.endswith("__init__") else module_path.rsplit(".", 1)[0]
+    if is_package or module_path.endswith("__init__"):
+        package_context = module_path.removesuffix(".__init__")
+    elif "." in module_path:
+        package_context = module_path.rsplit(".", 1)[0]
+    else:
+        package_context = ""
     suffix = module or ""
     relative_name = "." * level + suffix
     try:
@@ -279,25 +380,30 @@ def estimate_complexity(node: ast.AST) -> int:
         ast.For,
         ast.AsyncFor,
         ast.While,
-        ast.With,
-        ast.AsyncWith,
-        ast.Try,
         ast.ExceptHandler,
-        ast.BoolOp,
         ast.IfExp,
-        ast.Match,
+        ast.match_case,
         ast.comprehension,
     )
-    for child in ast.walk(node):
-        if isinstance(child, branch_nodes):
-            complexity += 1
+
+    def walk(current: ast.AST) -> None:
+        nonlocal complexity
+        for child in ast.iter_child_nodes(current):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(child, ast.BoolOp):
+                complexity += max(1, len(child.values) - 1)
+            elif isinstance(child, branch_nodes):
+                complexity += 1
+            walk(child)
+
+    walk(node)
     return complexity
 
 
 def compute_basic_metrics(file_info: FileInfo) -> None:
     complexities = [function.cyclomatic_complexity for function in file_info.functions.values()]
     if complexities:
-        file_info.avg_complexity = sum(complexities) / len(complexities)
         file_info.max_complexity = max(complexities)
         for function in file_info.functions.values():
             if function.cyclomatic_complexity == file_info.max_complexity:
@@ -315,7 +421,6 @@ def estimate_tokens(text: str) -> int:
 
 
 LONG_FUNCTION_LINES = 40
-_DYNAMIC_NAMES = {"eval", "exec", "getattr", "setattr", "hasattr", "__import__", "import_module"}
 
 
 def referenced_names(tree: ast.AST) -> set[str]:
@@ -351,27 +456,39 @@ def assign_cross_file_references(files: dict[str, FileInfo]) -> None:
 
 
 def assign_override_notes(files: dict[str, FileInfo]) -> None:
-    """Mark methods that share a name with a method on a same-named base class."""
-    methods_by_class: dict[str, list[tuple[str, str, int, int, set[str]]]] = {}
+    """Mark methods that override a method on an imported or same-file base class."""
+    methods_by_class: dict[str, list[tuple[str, str, dict[str, tuple[int, int]]]]] = {}
     for module_path, file_info in files.items():
-        for qualified, (start, end) in file_info.class_spans.items():
-            simple = qualified.split(".")[-1]
-            method_names = {function.name for function in file_info.functions.values() if function.class_name == simple}
-            methods_by_class.setdefault(simple, []).append((module_path, qualified, start, end, method_names))
-    for file_info in files.values():
         for qualified in file_info.class_spans:
             simple = qualified.split(".")[-1]
-            for base_expr in file_info.class_bases.get(simple, []):
+            method_spans = {
+                function.name: (function.lineno, function.end_lineno)
+                for function in file_info.functions.values()
+                if function.class_name == qualified
+            }
+            methods_by_class.setdefault(simple, []).append((module_path, qualified, method_spans))
+    for file_info in files.values():
+        imported_modules = set(file_info.imports)
+        for qualified in file_info.class_spans:
+            simple = qualified.split(".")[-1]
+            for base_expr in file_info.class_bases.get(qualified, []):
                 base_name = _base_simple_name(base_expr)
                 if not base_name or base_name == simple:
                     continue
-                for owner_module, owner_qualified, start, end, method_names in methods_by_class.get(base_name, []):
+                candidates = methods_by_class.get(base_name, [])
+                scoped = [
+                    entry
+                    for entry in candidates
+                    if entry[0] == file_info.module_path or entry[0] in imported_modules
+                ]
+                for owner_module, owner_qualified, method_spans in scoped:
                     if owner_module == file_info.module_path and owner_qualified == qualified:
                         continue
                     for function in file_info.functions.values():
-                        if function.class_name != simple or function.name not in method_names:
+                        if function.class_name != qualified or function.name not in method_spans:
                             continue
-                        note = f"{owner_module}:{owner_qualified}.{function.name} L{start}-{end}"
+                        m_start, m_end = method_spans[function.name]
+                        note = f"{owner_module}:{owner_qualified}.{function.name} L{m_start}-{m_end}"
                         if note not in function.overrides:
                             function.overrides.append(note)
 
@@ -384,16 +501,15 @@ def _base_simple_name(expression: str) -> str:
 def _attach_function_facts(function: FunctionInfo, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
     collector = _FunctionFactCollector()
     for child in node.body:
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         collector.visit(child)
     function.raises = collector.raises
     function.handlers = collector.handlers
-    function.dynamic_uses = collector.dynamic_uses
+    function.swallowed_handlers = collector.swallowed_handlers
     function.declared_globals = collector.declared_globals
     function.declared_nonlocals = collector.declared_nonlocals
     if (function.end_lineno - function.lineno + 1) >= LONG_FUNCTION_LINES:
-        function.branches = collector.branches
         function.unread_notes = _unread_branch_notes(node)
 
 
@@ -401,15 +517,17 @@ class _FunctionFactCollector(ast.NodeVisitor):
     def __init__(self) -> None:
         self.raises: list[str] = []
         self.handlers: list[str] = []
-        self.dynamic_uses: list[str] = []
+        self.swallowed_handlers: list[str] = []
         self.declared_globals: list[str] = []
         self.declared_nonlocals: list[str] = []
-        self.branches: list[tuple[int, str, str]] = []
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         return
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        return
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
         return
 
     def visit_Raise(self, node: ast.Raise) -> None:
@@ -427,6 +545,14 @@ class _FunctionFactCollector(ast.NodeVisitor):
         label = safe_unparse(node.type) if node.type is not None else "bare"
         if label not in self.handlers:
             self.handlers.append(label)
+        if node.type is None:
+            note = f"L{node.lineno}: bare except"
+            if note not in self.swallowed_handlers:
+                self.swallowed_handlers.append(note)
+        elif _is_swallowed_handler_body(node.body):
+            note = f"L{node.lineno}: except {label} swallowed"
+            if note not in self.swallowed_handlers:
+                self.swallowed_handlers.append(note)
         self.generic_visit(node)
 
     def visit_Global(self, node: ast.Global) -> None:
@@ -439,43 +565,25 @@ class _FunctionFactCollector(ast.NodeVisitor):
             if name not in self.declared_nonlocals:
                 self.declared_nonlocals.append(name)
 
-    def visit_Call(self, node: ast.Call) -> None:
-        label = call_name(node.func)
-        root = label.split(".", 1)[-1]
-        if root in _DYNAMIC_NAMES or label.startswith("importlib"):
-            if label not in self.dynamic_uses:
-                self.dynamic_uses.append(label)
-        self.generic_visit(node)
 
-    def visit_If(self, node: ast.If) -> None:
-        self._walk_if(node, "if")
-
-    def visit_Match(self, node: ast.Match) -> None:
-        for case in node.cases:
-            pattern = safe_unparse(case.pattern)
-            if pattern and pattern not in {item[2] for item in self.branches}:
-                self.branches.append((case.pattern.lineno, "case", pattern))
-            for stmt in case.body:
-                self.visit(stmt)
-
-    def _walk_if(self, node: ast.If, kind: str) -> None:
-        test = safe_unparse(node.test)
-        self.branches.append((node.lineno, kind, test))
-        for stmt in node.body:
-            self.visit(stmt)
-        if len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If):
-            self._walk_if(node.orelse[0], "elif")
-            return
-        if node.orelse:
-            self.branches.append((node.orelse[0].lineno, "else", ""))
-            for stmt in node.orelse:
-                self.visit(stmt)
+def _is_swallowed_handler_body(statements: list[ast.stmt]) -> bool:
+    if not statements:
+        return True
+    for stmt in statements:
+        if isinstance(stmt, (ast.Pass, ast.Continue)):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue
+        return False
+    return True
 
 
 def _unread_branch_notes(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
-    assigned = _parameter_names(node)
+    params = _parameter_names(node)
+    if not params:
+        return []
     notes: list[str] = []
-    _collect_unread(node.body, assigned, notes)
+    _collect_unread(node.body, params, notes)
     return notes
 
 
@@ -490,36 +598,50 @@ def _parameter_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
     return names
 
 
-def _collect_unread(statements: list[ast.stmt], assigned: set[str], notes: list[str]) -> None:
+def _collect_unread(statements: list[ast.stmt], params: set[str], notes: list[str]) -> None:
     for stmt in statements:
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
         if isinstance(stmt, ast.If):
-            _note_if_unread(stmt, assigned, notes)
+            _note_if_unread(stmt, params, notes)
+            current: ast.If | None = stmt
+            while current is not None:
+                _collect_unread(current.body, params, notes)
+                if len(current.orelse) == 1 and isinstance(current.orelse[0], ast.If):
+                    current = current.orelse[0]
+                else:
+                    _collect_unread(current.orelse, params, notes)
+                    current = None
+            continue
         for child in ast.iter_child_nodes(stmt):
             if isinstance(child, ast.stmt):
-                _collect_unread([child], assigned, notes)
-        assigned.update(_assigned_names(stmt))
+                _collect_unread([child], params, notes)
 
 
-def _note_if_unread(node: ast.If, assigned: set[str], notes: list[str]) -> None:
-    branches: list[tuple[int, str, set[str]]] = []
+def _note_if_unread(node: ast.If, params: set[str], notes: list[str]) -> None:
+    branches: list[tuple[int, str, set[str], set[str]]] = []
     current = node
     kind = "if"
     while True:
-        branches.append((current.lineno, kind, _loaded_names(current.body) | _loaded_in(current.test)))
+        loaded = _loaded_names(current.body) | _loaded_in(current.test)
+        assigned = _assigned_in_statements(current.body)
+        branches.append((current.lineno, kind, loaded, assigned))
         if len(current.orelse) == 1 and isinstance(current.orelse[0], ast.If):
             current = current.orelse[0]
             kind = "elif"
             continue
         if current.orelse:
-            branches.append((current.orelse[0].lineno, "else", _loaded_names(current.orelse)))
+            branches.append(
+                (current.orelse[0].lineno, "else", _loaded_names(current.orelse), _assigned_in_statements(current.orelse))
+            )
         break
-    if not branches:
+    if len(branches) < 2:
         return
-    used_somewhere = set.union(*(names for _, _, names in branches)) & assigned
-    for lineno, kind, names in branches:
-        for name in sorted(used_somewhere - names):
+    used_somewhere = set.union(*(loaded for _, _, loaded, _ in branches)) & params
+    if not used_somewhere:
+        return
+    for lineno, kind, loaded, assigned in branches:
+        for name in sorted(used_somewhere - loaded - assigned):
             note = f"{name} unread on the {kind} at L{lineno}"
             if note not in notes:
                 notes.append(note)
@@ -540,18 +662,10 @@ def _loaded_in(node: ast.AST) -> set[str]:
     return names
 
 
-def _assigned_names(node: ast.AST) -> set[str]:
+def _assigned_in_statements(statements: list[ast.stmt]) -> set[str]:
     names: set[str] = set()
-    targets: list[ast.AST] = []
-    if isinstance(node, ast.Assign):
-        targets.extend(node.targets)
-    elif isinstance(node, ast.AnnAssign) and node.target is not None:
-        targets.append(node.target)
-    elif isinstance(node, ast.AugAssign):
-        targets.append(node.target)
-    elif isinstance(node, (ast.For, ast.AsyncFor)):
-        targets.append(node.target)
-    for target in targets:
-        if isinstance(target, ast.Name):
-            names.add(target.id)
+    for stmt in statements:
+        for child in ast.walk(stmt):
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+                names.add(child.id)
     return names

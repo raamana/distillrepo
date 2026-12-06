@@ -4,6 +4,103 @@ from collections import deque
 
 from .models import FileInfo, FunctionInfo
 
+_PURE_BUILTINS = frozenset(
+    {
+        "abs",
+        "all",
+        "any",
+        "ascii",
+        "bin",
+        "bool",
+        "bytes",
+        "callable",
+        "chr",
+        "dict",
+        "dir",
+        "divmod",
+        "enumerate",
+        "filter",
+        "float",
+        "format",
+        "frozenset",
+        "hash",
+        "hex",
+        "id",
+        "int",
+        "isinstance",
+        "issubclass",
+        "iter",
+        "len",
+        "list",
+        "map",
+        "max",
+        "min",
+        "next",
+        "object",
+        "oct",
+        "ord",
+        "pow",
+        "range",
+        "repr",
+        "reversed",
+        "round",
+        "set",
+        "slice",
+        "sorted",
+        "str",
+        "sum",
+        "super",
+        "tuple",
+        "type",
+        "vars",
+        "zip",
+    }
+)
+_PURE_CONTAINER_METHODS = frozenset(
+    {
+        "append",
+        "capitalize",
+        "count",
+        "decode",
+        "discard",
+        "encode",
+        "endswith",
+        "extend",
+        "find",
+        "index",
+        "insert",
+        "isalnum",
+        "isalpha",
+        "isdigit",
+        "islower",
+        "isspace",
+        "isupper",
+        "items",
+        "join",
+        "keys",
+        "lower",
+        "lstrip",
+        "partition",
+        "removeprefix",
+        "removesuffix",
+        "replace",
+        "rfind",
+        "rpartition",
+        "rsplit",
+        "rstrip",
+        "setdefault",
+        "sort",
+        "split",
+        "splitlines",
+        "startswith",
+        "strip",
+        "title",
+        "upper",
+        "values",
+    }
+)
+_MAX_CALL_GRAPH_LINES = 500
+
 
 def build_import_graph(files: dict[str, FileInfo]) -> dict[str, list[str]]:
     graph: dict[str, list[str]] = {}
@@ -118,11 +215,16 @@ def order_modules(files: dict[str, FileInfo], graph: dict[str, list[str]]) -> li
     return ordered
 
 
-def render_import_tree(graph: dict[str, list[str]], files: dict[str, FileInfo], entry_module: str) -> list[str]:
+def render_import_tree(
+    graph: dict[str, list[str]],
+    files: dict[str, FileInfo],
+    entry_module: str,
+    visited: set[str] | None = None,
+) -> list[str]:
     if entry_module not in graph:
         return [f"- missing entry module: {entry_module}"]
     lines: list[str] = []
-    visited: set[str] = set()
+    seen = visited if visited is not None else set()
 
     def walk(node: str, depth: int, path: set[str]) -> None:
         file_info = files[node]
@@ -131,10 +233,10 @@ def render_import_tree(graph: dict[str, list[str]], files: dict[str, FileInfo], 
         if node in path:
             lines.append(f"{prefix}- {node} (cycle)")
             return
-        if node in visited and depth > 0:
+        if node in seen and depth > 0:
             lines.append(f"{prefix}- {node} (see above){suffix}")
             return
-        visited.add(node)
+        seen.add(node)
         lines.append(f"{prefix}- {node}{suffix}")
         next_path = set(path)
         next_path.add(node)
@@ -146,18 +248,25 @@ def render_import_tree(graph: dict[str, list[str]], files: dict[str, FileInfo], 
 
 
 def render_import_forest(graph: dict[str, list[str]], files: dict[str, FileInfo], root_modules: list[str]) -> list[str]:
-    roots = [module for module in root_modules if module in files]
-    if not roots:
+    unique_roots = sorted({module for module in root_modules if module in files})
+    if not unique_roots:
         return ["- missing root modules"]
+    # Expand topological roots (fan_in == 0) first, sharing visited across trees so each module expands once.
+    ordered_roots = sorted(unique_roots, key=lambda module: (files[module].fan_in > 0, module))
+    visited: set[str] = set()
     lines: list[str] = []
-    for index, root in enumerate(sorted(dict.fromkeys(roots))):
-        if index:
+    for root in ordered_roots:
+        if root in visited:
+            continue
+        if lines:
             lines.append("")
-        lines.extend(render_import_tree(graph, files, root))
+        lines.extend(render_import_tree(graph, files, root, visited=visited))
     return lines
 
 
-def render_call_graph(files: dict[str, FileInfo], entry_module: str, entry_function: str, max_depth: int | None) -> list[str]:
+def render_call_graph(
+    files: dict[str, FileInfo], entry_module: str, entry_function: str, max_depth: int | None
+) -> list[str]:
     if entry_module not in files:
         return [f"- missing entry module: {entry_module}"]
     entry = _locate_entry_function(files[entry_module], entry_function)
@@ -165,42 +274,63 @@ def render_call_graph(files: dict[str, FileInfo], entry_module: str, entry_funct
         return [f"- missing entry function: {entry_function} in {entry_module}"]
 
     lines: list[str] = []
+    expanded: set[tuple[str, str]] = set()
+    truncated = False
 
     def walk(
         module_path: str,
         qualified_name: str,
         depth: int,
         path_set: set[tuple[str, str]],
-        chain: list[str],
     ) -> None:
-        marker = f"{module_path}:{qualified_name}"
-        chain_text = " -> ".join([*chain, marker])
-        if (module_path, qualified_name) in path_set:
-            lines.append(f"- {chain_text} (cycle)")
+        nonlocal truncated
+        if len(lines) >= _MAX_CALL_GRAPH_LINES:
+            truncated = True
             return
-        lines.append(f"- {chain_text}")
+        node_key = (module_path, qualified_name)
+        prefix = "  " * depth
+        marker = f"{module_path}:{qualified_name}"
+        if node_key in path_set:
+            lines.append(f"{prefix}- {marker} (cycle)")
+            return
+        if node_key in expanded and depth > 0:
+            lines.append(f"{prefix}- {marker} (see above)")
+            return
+        lines.append(f"{prefix}- {marker}")
         if max_depth is not None and depth >= max_depth:
             return
         function = files[module_path].functions.get(qualified_name)
         if function is None:
             return
+        expanded.add(node_key)
         next_path_set = set(path_set)
-        next_path_set.add((module_path, qualified_name))
-        next_chain = [*chain, marker]
+        next_path_set.add(node_key)
+        child_prefix = "  " * (depth + 1)
         for resolved in function.resolved_calls:
+            if len(lines) >= _MAX_CALL_GRAPH_LINES:
+                truncated = True
+                return
             if resolved.target_module_path and resolved.target_module_path in files and resolved.target_qualified_name:
                 walk(
                     resolved.target_module_path,
                     resolved.target_qualified_name,
                     depth + 1,
                     next_path_set,
-                    next_chain,
                 )
-            else:
-                lines.append(f"- {' -> '.join([*next_chain, f'{resolved.source_raw_name} ({resolved.resolution_kind})'])}")
+            elif not _is_trivial_unresolved(resolved.source_raw_name):
+                lines.append(f"{child_prefix}- {resolved.source_raw_name} ({resolved.resolution_kind})")
 
-    walk(entry.module_path, entry.qualified_name, 0, set(), [])
+    walk(entry.module_path, entry.qualified_name, 0, set())
+    if truncated:
+        lines.append(f"- ... call graph truncated at {_MAX_CALL_GRAPH_LINES} lines")
     return lines
+
+
+def _is_trivial_unresolved(raw_name: str) -> bool:
+    if "." not in raw_name:
+        return raw_name in _PURE_BUILTINS
+    attr = raw_name.rsplit(".", 1)[-1]
+    return attr in _PURE_CONTAINER_METHODS
 
 
 def _locate_entry_function(file_info: FileInfo, entry_function: str) -> FunctionInfo | None:
