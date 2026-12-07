@@ -75,7 +75,7 @@ class RankingAndBudgetRenderTests(unittest.TestCase):
     def test_ranking_hotspots_boilerplate_dampening_and_all_inclusion_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pkg = self._build_multi_module_package(Path(tmp))
-            for mode in ("review", "architecture", "hotspots", "entrypath", "budgeted", "concat", "plain_concat", "full"):
+            for mode in ("architecture", "full"):
                 cfg = Config(
                     package_root=pkg,
                     package_name="pkg",
@@ -86,9 +86,10 @@ class RankingAndBudgetRenderTests(unittest.TestCase):
                     use_jedi=False,
                     use_radon=False,
                     use_vulture=False,
-                    write_ir=False,
+                    use_ruff=False,
+                    use_pyright=False,
                     analysis_kind="application",
-                    include_unreachable=(mode != "budgeted"),
+                    include_unreachable=True,
                 )
                 res = analyze(cfg)
                 self.assertEqual(res.cycles, [["pkg.cycle_a", "pkg.cycle_b"]])
@@ -102,7 +103,7 @@ class RankingAndBudgetRenderTests(unittest.TestCase):
 
             self.assertEqual(generate_observations({}, [], []), [])
 
-    def test_budgets_degrade_modes_and_render_findings_warnings_and_plain_concat(self) -> None:
+    def test_budgets_degrade_modes_and_render_findings_and_warnings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pkg = self._build_multi_module_package(Path(tmp))
             cfg = Config(
@@ -110,13 +111,14 @@ class RankingAndBudgetRenderTests(unittest.TestCase):
                 package_name="pkg",
                 entry_point_module="cli.py",
                 entry_point_function="main",
-                review_mode="review",
+                review_mode="architecture",
                 max_tokens=180,
                 max_files=3,
                 use_jedi=False,
                 use_radon=False,
                 use_vulture=False,
-                write_ir=False,
+                use_ruff=False,
+                use_pyright=False,
                 analysis_kind="application",
             )
             res = analyze(cfg)
@@ -143,7 +145,6 @@ class RankingAndBudgetRenderTests(unittest.TestCase):
             self.assertIn("Sample analyzer warning", bundle)
             self.assertIn("# Skipped Supplemental Files", bundle)
             self.assertIn("# Semantic index: basedpyright", bundle)
-            # Summary/signature files retain # RAISES / # HANDLERS when body is elided
             if res.files["pkg.core"].inclusion_mode in {"summary", "signature"}:
                 self.assertIn("# RAISES", bundle)
                 self.assertIn("# HANDLERS", bundle)
@@ -154,49 +155,17 @@ class RankingAndBudgetRenderTests(unittest.TestCase):
                 package_name="pkg",
                 entry_point_module="cli.py",
                 entry_point_function="main",
-                review_mode="review",
+                review_mode="architecture",
                 max_chars=1,
                 use_jedi=False,
                 use_radon=False,
                 use_vulture=False,
-                write_ir=False,
+                use_ruff=False,
+                use_pyright=False,
                 analysis_kind="application",
             )
             tiny_bundle = render_bundle(analyze(tiny_cfg))
             self.assertIn("# No files included.", tiny_bundle)
-
-            # plain_concat with supplemental files and all-excluded case
-            plain_cfg = Config(
-                package_root=pkg,
-                package_name="pkg",
-                entry_point_module="cli.py",
-                entry_point_function="main",
-                review_mode="plain_concat",
-                use_jedi=False,
-                use_radon=False,
-                use_vulture=False,
-                write_ir=False,
-                analysis_kind="application",
-                include_unreachable=False,
-            )
-            plain_res = analyze(plain_cfg)
-            plain_res.supplemental_files.append(
-                SupplementalFile(
-                    path=pkg / "notes.txt",
-                    relative_path="notes.txt",
-                    text="hello supplemental\n",
-                    size_bytes=19,
-                    estimated_tokens=5,
-                )
-            )
-            plain_bundle = render_bundle(plain_res)
-            self.assertIn("hello supplemental", plain_bundle)
-            self.assertNotIn("def extra_0", plain_bundle)
-
-            for fi in plain_res.files.values():
-                fi.inclusion_mode = "excluded"
-            plain_res.supplemental_files.clear()
-            self.assertEqual(render_bundle(plain_res), "")
 
     def test_two_file_bundle_clamps_midpoint_before_last_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -216,7 +185,8 @@ class RankingAndBudgetRenderTests(unittest.TestCase):
                 use_jedi=False,
                 use_radon=False,
                 use_vulture=False,
-                write_ir=False,
+                use_ruff=False,
+                use_pyright=False,
                 analysis_kind="application",
             )
             bundle = render_bundle(analyze(cfg))
@@ -261,7 +231,8 @@ class RankingAndBudgetRenderTests(unittest.TestCase):
                 use_jedi=False,
                 use_radon=False,
                 use_vulture=False,
-                write_ir=False,
+                use_ruff=False,
+                use_pyright=False,
                 analysis_kind="application",
             )
             res = analyze(cfg)
@@ -275,23 +246,24 @@ class RankingAndBudgetRenderTests(unittest.TestCase):
             self.assertEqual(_entry_call_targets(res.files, "pkg.missing", "start"), set())
             self.assertEqual(_entry_call_targets(res.files, "pkg.entry", "missing_fn"), set())
 
-            # Budgeted mode excludes unreachable files
+            # exclude_unreachable=True excludes unreachable files
             (pkg / "unused.py").write_text("def never():\n    return 0\n", encoding="utf-8")
-            cfg_budget = Config(
+            cfg_unreach = Config(
                 package_root=pkg,
                 package_name="pkg",
                 entry_point_module="entry.py",
                 entry_point_function=None,
-                review_mode="budgeted",
-                include_unreachable=True,
+                review_mode="architecture",
+                include_unreachable=False,
                 use_jedi=False,
                 use_radon=False,
                 use_vulture=False,
-                write_ir=False,
+                use_ruff=False,
+                use_pyright=False,
                 analysis_kind="application",
             )
-            res_b = analyze(cfg_budget)
-            self.assertEqual(res_b.files["pkg.unused"].inclusion_mode, "excluded")
+            res_u = analyze(cfg_unreach)
+            self.assertEqual(res_u.files["pkg.unused"].inclusion_mode, "excluded")
 
             # Empty files bundle renders "- none" for Repo Map and Observations
             empty_dir = Path(tmp) / "only_yaml"

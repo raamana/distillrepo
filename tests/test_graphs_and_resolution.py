@@ -58,7 +58,6 @@ def _file(
         relative_path=rel,
         module_path=module,
         source="",
-        cleaned_source="",
         lines=10,
         sloc=8,
         module_docstring=None,

@@ -60,7 +60,8 @@ def _config(root: Path, mode: str) -> Config:
         use_jedi=False,
         use_radon=False,
         use_vulture=False,
-        write_ir=False,
+        use_ruff=False,
+        use_pyright=False,
         analysis_kind="application",
     )
 
@@ -78,7 +79,7 @@ class ReviewLayoutTests(unittest.TestCase):
         return render_bundle(analyze(_config(self.root, mode)))
 
     def test_structured_modes_share_the_review_layout(self) -> None:
-        for mode in ("full", "review", "architecture", "hotspots", "entrypath", "budgeted", "concat"):
+        for mode in ("full", "architecture"):
             bundle = self._bundle(mode)
             self.assertIn("# Repo Map", bundle, mode)
             self.assertIn("# Start Here", bundle, mode)
@@ -99,12 +100,12 @@ class ReviewLayoutTests(unittest.TestCase):
             closing_section = bundle.split("# Closing Index", 1)[1].split("# Observations", 1)[0]
             self.assertNotIn("| def ", closing_section, mode)
 
-    def test_plain_concat_stays_source_only(self) -> None:
-        bundle = self._bundle("plain_concat")
-        self.assertNotIn("# Repo Map", bundle)
-        self.assertNotIn("# FILE:", bundle)
-        self.assertIn("def helper(value):", bundle)
-        self.assertIn("def main():", bundle)
+    def test_architecture_mode_omits_function_bodies_and_supplemental_bodies(self) -> None:
+        arch = self._bundle("architecture")
+        self.assertIn("# Repo Map", arch)
+        self.assertIn("def helper(value): ...", arch)
+        self.assertNotIn("return token", arch)
+        self.assertNotIn("# Supplemental Files", arch)
 
     def test_full_mode_keeps_source_and_marks_long_functions(self) -> None:
         bundle = self._bundle("full")
@@ -140,27 +141,26 @@ class ReviewLayoutTests(unittest.TestCase):
         ]
         lines.extend("        step = 0" for _ in range(38))
         (pkg / "cli.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        for mode in ("full", "review"):
-            cfg = Config(
-                package_root=pkg,
-                package_name="pkg",
-                entry_point_module="cli.py",
-                entry_point_function=None,
-                review_mode=mode,
-                use_jedi=False,
-                use_radon=False,
-                use_vulture=False,
-                write_ir=False,
-                analysis_kind="library",
-            )
-            bundle = render_bundle(analyze(cfg))
-            self.assertIn("    # [distill] pkg.cli:Service.long_method", bundle, mode)
-            self.assertIn(
-                "    # [distill] pkg.cli:Service.long_method L9-52 | unread: token unread on the if at L10; user unread on the elif at L12\n    @decorator\n    def long_method",
-                bundle,
-                mode,
-            )
-            self.assertIn("    # [distill] end Service.long_method:", bundle, mode)
+        cfg = Config(
+            package_root=pkg,
+            package_name="pkg",
+            entry_point_module="cli.py",
+            entry_point_function=None,
+            review_mode="full",
+            use_jedi=False,
+            use_radon=False,
+            use_vulture=False,
+            use_ruff=False,
+            use_pyright=False,
+            analysis_kind="library",
+        )
+        bundle = render_bundle(analyze(cfg))
+        self.assertIn("    # [distill] pkg.cli:Service.long_method", bundle)
+        self.assertIn(
+            "    # [distill] pkg.cli:Service.long_method L9-52 | unread: token unread on the if at L10; user unread on the elif at L12\n    @decorator\n    def long_method",
+            bundle,
+        )
+        self.assertIn("    # [distill] end Service.long_method:", bundle)
 
     def test_swallowed_exceptions_and_single_file_midpoint_and_fence_escaping(self) -> None:
         pkg = self.root / "single" / "pkg"
@@ -178,7 +178,8 @@ class ReviewLayoutTests(unittest.TestCase):
             use_jedi=False,
             use_radon=False,
             use_vulture=False,
-            write_ir=False,
+            use_ruff=False,
+            use_pyright=False,
             analysis_kind="application",
         )
         result = analyze(cfg)
@@ -227,7 +228,8 @@ class ReviewLayoutTests(unittest.TestCase):
             use_jedi=False,
             use_radon=False,
             use_vulture=False,
-            write_ir=False,
+            use_ruff=False,
+            use_pyright=False,
             analysis_kind="selected_files",
         )
         bundle = render_bundle(analyze(cfg))
@@ -269,7 +271,6 @@ class ReviewLayoutTests(unittest.TestCase):
             relative_path="wide.py",
             module_path="pkg.wide",
             source="",
-            cleaned_source="",
             lines=1,
             sloc=1,
             module_docstring=None,
@@ -318,10 +319,10 @@ class ReviewLayoutTests(unittest.TestCase):
         self.assertIn("# FILE: chain.py", bundle)
         self.assertIn("# FILE: cli.py", bundle)
         self.assertIn("pkg.chain:f", bundle)
-        review = _config(self.root / "kept", "review")
-        review.call_graph_depth = 4
-        review_bundle = render_bundle(analyze(review))
-        self.assertNotIn("pkg.chain:f", review_bundle)
+        arch = _config(self.root / "kept", "architecture")
+        arch.call_graph_depth = 4
+        arch_bundle = render_bundle(analyze(arch))
+        self.assertNotIn("pkg.chain:f", arch_bundle)
 
 
 if __name__ == "__main__":

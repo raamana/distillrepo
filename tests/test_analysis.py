@@ -4,37 +4,28 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from distillrepo.analysis import analyze_files, clean_source, resolve_import_from
+from distillrepo.analysis import analyze_files, normalize_source_whitespace, resolve_import_from
 from distillrepo.api import analyze
 from distillrepo.graphs import render_call_graph
-from distillrepo.ir import _build_called_by_index, _symbols_payload
 from distillrepo.models import Config
 
 
 class SourceCleaningTests(unittest.TestCase):
-    def test_clean_source_strips_trailing_whitespace_and_collapses_large_blank_runs(self) -> None:
-        source = "\n".join(
-            [
-                "# ===== FILE: generated.py",
-                "",
-                "",
-                "def first():    ",
-                "    return 1\t",
-                "",
-                "",
-                "",
-                "",
-                "def second():",
-                "    return 2",
-                "",
-                "",
-                "",
-            ]
-        )
-
-        header_pattern = Config.__dataclass_fields__["header_strip_pattern"].default
-        cleaned = clean_source(source, header_pattern)
-
+    def test_normalize_source_whitespace_strips_trailing_and_collapses_large_blank_runs(self) -> None:
+        lines = [
+            "def first():    ",
+            "    return 1\t",
+            "",
+            "",
+            "",
+            "",
+            "def second():",
+            "    return 2",
+            "",
+            "",
+            "",
+        ]
+        cleaned = normalize_source_whitespace(lines)
         self.assertEqual(
             cleaned,
             "\n".join(
@@ -194,7 +185,8 @@ class StaticAnalysisRegressionTests(unittest.TestCase):
                 use_jedi=True,
                 use_radon=False,
                 use_vulture=False,
-                write_ir=False,
+                use_ruff=False,
+                use_pyright=False,
                 analysis_kind="application",
             )
             res = analyze(cfg)
@@ -208,11 +200,6 @@ class StaticAnalysisRegressionTests(unittest.TestCase):
             self.assertIn("pkg.service:Service.run", call_graph_text)
             self.assertIn("pkg.service:Service._step", call_graph_text)
             self.assertIn("pkg.leaf:sink", call_graph_text)
-            # IR symbol IDs and called_by must match with zero dangling references
-            sym_ids = {s["id"] for s in _symbols_payload(res)}
-            called_by = _build_called_by_index(res)
-            self.assertEqual([k for k in called_by if k not in sym_ids], [])
-            self.assertIn("symbol:pkg.leaf.sink", called_by)
 
     def test_call_graph_deduplicates_diamond_dag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -234,7 +221,8 @@ class StaticAnalysisRegressionTests(unittest.TestCase):
                 use_jedi=False,
                 use_radon=False,
                 use_vulture=False,
-                write_ir=False,
+                use_ruff=False,
+                use_pyright=False,
                 analysis_kind="application",
             )
             res = analyze(cfg)

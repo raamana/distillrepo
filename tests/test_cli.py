@@ -28,13 +28,14 @@ class CliTests(unittest.TestCase):
                 "--output", str(output)
             ], cwd=project)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Audit: OK", result.stdout)
             bundle = output.read_text()
             self.assertIn("return work()", bundle)
             self.assertIn('return "done"', bundle)
-            relationships = (project / ".distillrepo" / "relationships.json").read_text()
-            self.assertIn("sample_pkg.dashboard", relationships)
-            self.assertIn("sample_pkg.worker", relationships)
-            self.assertIn("callback", relationships)
+            self.assertIn("sample_pkg.dashboard", bundle)
+            self.assertIn("sample_pkg.worker", bundle)
+            self.assertIn("callback", bundle)
+            self.assertFalse((project / ".distillrepo").exists())
 
     def test_selected_files_do_not_require_project_entrypoint(self) -> None:
         for selector in ("paths", "git"):
@@ -56,6 +57,7 @@ class CliTests(unittest.TestCase):
                 output = project / "bundle.txt"
                 result = self._run_cli([*flags, "--output", str(output)], cwd=project)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Audit: OK", result.stdout)
                 bundle = output.read_text()
                 self.assertIn("| Mode: full", bundle)
                 self.assertIn("| Files: 12", bundle)
@@ -63,8 +65,7 @@ class CliTests(unittest.TestCase):
                 for index in range(12):
                     self.assertIn(f"return 'body-{index}'", bundle)
                 self.assertNotIn("# FILE: src/sample_pkg/cli.py", bundle)
-                symbols = json.loads((project / ".distillrepo" / "symbols.json").read_text())
-                self.assertIn("work11", json.dumps(symbols))
+                self.assertIn("work11", bundle)
 
     def test_include_path_allows_non_python_only_selection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -87,7 +88,7 @@ class CliTests(unittest.TestCase):
             self.assertIn("Entry module not found", result.stderr)
             self.assertNotIn("Traceback", result.stderr)
 
-    def test_no_args_writes_full_bundle_to_current_directory_without_ir(self) -> None:
+    def test_no_args_writes_verified_full_bundle_to_current_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp)
             self._write_sample_project(project)
@@ -95,7 +96,7 @@ class CliTests(unittest.TestCase):
             result = self._run_cli([], cwd=project)
 
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("IR: skipped (--no-ir)", result.stdout)
+            self.assertIn("Audit: OK", result.stdout)
             bundles = sorted(project.glob("distilled.sample_pkg.*.py"))
             self.assertEqual(len(bundles), 1)
             self.assertFalse((project / "src" / "sample_pkg" / ".distillrepo").exists())
@@ -117,7 +118,7 @@ class CliTests(unittest.TestCase):
             self._write_sample_project(project)
             output = project / "artifacts" / "review" / "bundle.py"
 
-            result = self._run_cli([str(project), "--output", str(output), "--no-ir"], cwd=project)
+            result = self._run_cli([str(project), "--output", str(output)], cwd=project)
 
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(output.is_file())
@@ -174,7 +175,7 @@ class CliTests(unittest.TestCase):
                 check=True,
             )
             output = project / "git-bundle.txt"
-            result = self._run_cli([".", "--git", "--no-ir", "--output", str(output)], cwd=project)
+            result = self._run_cli([".", "--git", "--output", str(output)], cwd=project)
             self.assertEqual(result.returncode, 0, result.stderr)
             bundle = output.read_text(encoding="utf-8")
             self.assertIn("# FILE: src/sample_pkg/cli.py", bundle)
@@ -185,7 +186,7 @@ class CliTests(unittest.TestCase):
 
             included = project / "with-tests.txt"
             result = self._run_cli(
-                [".", "--git", "--include-tests", "--no-ir", "--output", str(included)],
+                [".", "--git", "--include-tests", "--output", str(included)],
                 cwd=project,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -214,7 +215,7 @@ class CliTests(unittest.TestCase):
             )
             output = project / "git-bundle.txt"
             result = self._run_cli(
-                [".", "--git", "--exclude-paths", "vendor", "notes", "uv.lock", "--no-ir", "--output", str(output)],
+                [".", "--git", "--exclude-paths", "vendor", "notes", "uv.lock", "--output", str(output)],
                 cwd=project,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -228,7 +229,7 @@ class CliTests(unittest.TestCase):
             # --exclude-paths also works with --include-path and default discovery
             inc_output = project / "inc-bundle.txt"
             inc_result = self._run_cli(
-                [".", "--include-path", "src/sample_pkg", "vendor", "--exclude-paths", "vendor", "--no-ir", "--output", str(inc_output)],
+                [".", "--include-path", "src/sample_pkg", "vendor", "--exclude-paths", "vendor", "--output", str(inc_output)],
                 cwd=project,
             )
             self.assertEqual(inc_result.returncode, 0, inc_result.stderr)
@@ -238,7 +239,7 @@ class CliTests(unittest.TestCase):
 
             default_output = project / "default-bundle.py"
             default_result = self._run_cli(
-                [".", "--exclude-paths", "src/sample_pkg/worker.py", "--review-mode", "full", "--no-ir", "--output", str(default_output)],
+                [".", "--no-git", "--exclude-paths", "src/sample_pkg/worker.py", "--review-mode", "full", "--output", str(default_output)],
                 cwd=project,
             )
             self.assertEqual(default_result.returncode, 0, default_result.stderr)
@@ -260,7 +261,7 @@ class CliTests(unittest.TestCase):
             output = project / "bundle.txt"
 
             result = self._run_cli(
-                [".", "--include-path", "src/sample_pkg", ".env", ".env.example", "private.key", "escape_link.txt", "--no-ir", "--output", str(output)],
+                [".", "--include-path", "src/sample_pkg", ".env", ".env.example", "private.key", "escape_link.txt", "--output", str(output)],
                 cwd=project,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -276,18 +277,18 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp)
             self._write_sample_project(project)
-            bad_regex = self._run_cli([str(project), "--exclude-regex", "[unclosed", "--no-ir"], cwd=project)
+            bad_regex = self._run_cli([str(project), "--exclude-regex", "[unclosed"], cwd=project)
             self.assertNotEqual(bad_regex.returncode, 0)
             self.assertIn("Invalid --exclude-regex", bad_regex.stderr)
             self.assertNotIn("Traceback", bad_regex.stderr)
 
             (project / "pyproject.toml").write_text("[project\nbroken = \n", encoding="utf-8")
-            bad_toml = self._run_cli([str(project), "--no-ir"], cwd=project)
+            bad_toml = self._run_cli([str(project)], cwd=project)
             self.assertNotEqual(bad_toml.returncode, 0)
             self.assertIn("Unable to parse", bad_toml.stderr)
             self.assertNotIn("Traceback", bad_toml.stderr)
 
-    def test_nested_entrypoint_ir_metadata_uses_full_module_path(self) -> None:
+    def test_nested_entrypoint_uses_full_module_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp)
             self._write_sample_project(project)
@@ -312,17 +313,10 @@ class CliTests(unittest.TestCase):
                 cwd=project,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            entrypoints = json.loads(
-                (project / "src" / "sample_pkg" / ".distillrepo" / "entrypoints.json").read_text(encoding="utf-8")
-            )
-            self.assertEqual(entrypoints[0]["module_path"], "sample_pkg.sub.app")
-            self.assertEqual(entrypoints[0]["id"], "symbol:sample_pkg.sub.app.start")
-            self.assertEqual(entrypoints[0]["kind"], "cli_entrypoint")
-            manifest = json.loads(
-                (project / "src" / "sample_pkg" / ".distillrepo" / "manifest.json").read_text(encoding="utf-8")
-            )
-            self.assertIn("ruff", manifest["analysis"]["enabled_enrichers"])
-            self.assertIn("pyright", manifest["analysis"]["enabled_enrichers"])
+            bundle = output.read_text(encoding="utf-8")
+            self.assertIn("| Entry: sub/app.py:start", bundle)
+            self.assertIn("sample_pkg.sub.app:start", bundle)
+            self.assertIn("ruff=on typecheck=on", bundle)
 
     def test_include_path_bundles_multiple_selected_folders(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -335,6 +329,7 @@ class CliTests(unittest.TestCase):
             cache.mkdir()
             (first / "a.py").write_text("A = 1\n", encoding="utf-8")
             (first / "scratch.md").write_text("# Scratch\n", encoding="utf-8")
+            (first / "demo.ipynb").write_text('{"cells": []}\n', encoding="utf-8")
             (second / "b.yaml").write_text("b: 2\n", encoding="utf-8")
             (cache / "ignored.pyc").write_bytes(b"compiled")
             output = project / "paths-bundle.txt"
@@ -358,9 +353,10 @@ class CliTests(unittest.TestCase):
             self.assertIn("# Distillrepo Review Bundle", bundle)
             self.assertIn("# Source selection: selected paths", bundle)
             self.assertIn("# FILE: first/a.py", bundle)
+            self.assertIn("# FILE: first/scratch.md", bundle)
             self.assertIn("# FILE: second/b.yaml", bundle)
-            self.assertIn("scratch.md: non-code file not declared in pyproject", bundle)
-            self.assertNotIn("# FILE: first/scratch.md", bundle)
+            self.assertIn("1 non-code bulk files excluded", bundle)
+            self.assertNotIn("# FILE: first/demo.ipynb", bundle)
             self.assertIn("ignored.pyc: excluded directory", bundle)
             self.assertNotIn("compiled", bundle)
 
@@ -394,7 +390,6 @@ class CliTests(unittest.TestCase):
                     "main",
                     "--review-mode",
                     "full",
-                    "--no-ir",
                     "--output",
                     str(output),
                 ],
@@ -433,7 +428,6 @@ class CliTests(unittest.TestCase):
                     "scripts/run-dashboard.py",
                     "--review-mode",
                     "full",
-                    "--no-ir",
                     "--output",
                     str(output),
                 ],
