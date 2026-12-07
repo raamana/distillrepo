@@ -8,6 +8,9 @@ from pathlib import Path
 from .models import Config, FileInfo, Finding, UnusedCandidate
 
 
+_MAX_RADON_MI_CHARS = 100_000
+
+
 def apply_radon_metrics(files: dict[str, FileInfo], config: Config) -> list[str]:
     if not config.use_radon:
         return []
@@ -18,7 +21,7 @@ def apply_radon_metrics(files: dict[str, FileInfo], config: Config) -> list[str]
         return ["Radon unavailable; using internal complexity heuristic."]
 
     for file_info in files.values():
-        if file_info.parse_error:
+        if file_info.parse_error or not file_info.functions:
             continue
         try:
             blocks = cc_visit(file_info.source)
@@ -34,10 +37,11 @@ def apply_radon_metrics(files: dict[str, FileInfo], config: Config) -> list[str]
         for qualified_name, function in file_info.functions.items():
             if qualified_name in complexity_by_name:
                 function.cyclomatic_complexity = complexity_by_name[qualified_name]
-        try:
-            file_info.maintainability_index = round(float(mi_visit(file_info.source, multi=True)), 1)
-        except Exception:
-            pass
+        if len(file_info.source) <= _MAX_RADON_MI_CHARS:
+            try:
+                file_info.maintainability_index = round(float(mi_visit(file_info.source, multi=True)), 1)
+            except Exception:
+                pass
         _recompute_file_metrics(file_info)
     return []
 
@@ -51,8 +55,11 @@ def detect_unused_candidates(files: dict[str, FileInfo], config: Config) -> tupl
         return [], ["Vulture unavailable; skipping unused-code candidates."]
 
     vulture = Vulture(verbose=False)
+    valid_paths = [str(file_info.path) for file_info in files.values() if not file_info.parse_error]
+    if not valid_paths:
+        return [], []
     try:
-        vulture.scavenge([str(file_info.path) for file_info in files.values()])
+        vulture.scavenge(valid_paths)
         raw_items = vulture.get_unused_code()
     except Exception:
         return [], ["Vulture failed; skipping unused-code candidates."]
@@ -98,7 +105,9 @@ def _match_symbol(file_info: FileInfo, name: str, lineno: int) -> tuple[str | No
     return None, None
 
 
-_RUFF_SELECT = "F,B,S,BLE,TRY002,TRY003,TRY201,TRY300,TRY301,TRY400,TRY401,ASYNC"
+_RUFF_SELECT = "F,B,PLE,S,BLE,TRY002,TRY003,TRY201,TRY300,TRY301,TRY400,TRY401,ASYNC"
+# Skip rules already surfaced deterministically in # Static Pre-Flags [OBSERVED]
+_RUFF_IGNORE = "B006,B023"
 _SUBPROCESS_TIMEOUT_SECONDS = 60
 _TOOL_BATCH_SIZE = 200
 
@@ -125,6 +134,8 @@ def apply_ruff(files: dict[str, FileInfo], config: Config) -> list[str]:
                     "json",
                     "--select",
                     _RUFF_SELECT,
+                    "--ignore",
+                    _RUFF_IGNORE,
                     "--exit-zero",
                     *batch,
                 ],
@@ -168,49 +179,104 @@ def apply_ruff(files: dict[str, FileInfo], config: Config) -> list[str]:
     return []
 
 
-def apply_pyright(files: dict[str, FileInfo], config: Config) -> tuple[list[str], str]:
+def apply_typecheck(files: dict[str, FileInfo], config: Config) -> tuple[list[str], str]:
     if not config.use_pyright or not files:
         return [], ""
-    binary = shutil.which("basedpyright") or shutil.which("pyright")
+    binary = (
+        shutil.which("ty")
+        or shutil.which("pyrefly")
+        or shutil.which("basedpyright")
+        or shutil.which("pyright")
+    )
     if binary is None:
-        return ["Pyright unavailable; semantic diagnostics were not added. Reference counts stay name-based."], ""
+        return [], "Type checker not installed (optional: install ty, pyrefly, or basedpyright)."
+    tool_name = Path(binary).name
+    if tool_name == "ty":
+        return _run_typechecker_batches(binary, ["check", "--output-format", "gitlab"], files, _extract_ty_items)
+    if tool_name == "pyrefly":
+        return _run_typechecker_batches(binary, ["check", "--output-format", "json"], files, _extract_pyrefly_items)
+    return _run_typechecker_batches(binary, ["--outputjson"], files, _extract_pyright_items)
+
+
+apply_pyright = apply_typecheck
+
+
+def _extract_ty_items(payload: object) -> list[tuple[str, int, str, str, bool]]:
+    items: list[tuple[str, int, str, str, bool]] = []
+    for item in payload if isinstance(payload, list) else []:
+        loc = item.get("location") or {}
+        rule = str(item.get("check_name") or "diagnostic")
+        message = str(item.get("description") or "").strip()
+        is_missing_import = "unresolved-import" in rule or ("import" in message.lower() and "could not" in message.lower())
+        line = int((loc.get("lines") or {}).get("begin") or 1)
+        items.append((str(loc.get("path") or ""), line, rule, message, is_missing_import))
+    return items
+
+
+def _extract_pyrefly_items(payload: object) -> list[tuple[str, int, str, str, bool]]:
+    errors = payload.get("errors") if isinstance(payload, dict) else []
+    items: list[tuple[str, int, str, str, bool]] = []
+    for item in errors if isinstance(errors, list) else []:
+        rule = str(item.get("name") or "diagnostic")
+        message = str(item.get("description") or item.get("concise_description") or "").strip()
+        is_missing_import = "missing-import" in rule or ("import" in message.lower() and "could not" in message.lower())
+        items.append((str(item.get("path") or ""), int(item.get("line") or 1), rule, message, is_missing_import))
+    return items
+
+
+def _extract_pyright_items(payload: object) -> list[tuple[str, int, str, str, bool]]:
+    diagnostics = payload.get("generalDiagnostics") if isinstance(payload, dict) else []
+    items: list[tuple[str, int, str, str, bool]] = []
+    for item in diagnostics if isinstance(diagnostics, list) else []:
+        message = str(item.get("message") or "").strip()
+        is_missing_import = "import" in message.lower() and "could not" in message.lower()
+        start = (item.get("range") or {}).get("start") or {}
+        line = int(start.get("line") or 0) + 1
+        rule = str(item.get("rule") or item.get("severity") or "diagnostic")
+        items.append((str(item.get("file") or ""), line, rule, message, is_missing_import))
+    return items
+
+
+def _run_typechecker_batches(
+    binary: str,
+    base_args: list[str],
+    files: dict[str, FileInfo],
+    extract_fn,
+) -> tuple[list[str], str]:
+    tool_name = Path(binary).name
     by_path = {_resolved(file_info.path): file_info for file_info in files.values()}
     matched_diagnostics = 0
     missing_imports = 0
     for batch in _batched_paths(files):
         try:
             completed = subprocess.run(
-                [binary, "--outputjson", *batch],
+                [binary, *base_args, *batch],
                 capture_output=True,
                 text=True,
                 check=False,
                 timeout=_SUBPROCESS_TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired:
-            return [f"{Path(binary).name} timed out after {_SUBPROCESS_TIMEOUT_SECONDS}s; semantic diagnostics were not added."], ""
+            return [f"{tool_name} timed out after {_SUBPROCESS_TIMEOUT_SECONDS}s; type diagnostics were not added."], ""
+        if not completed.stdout.strip():
+            continue
         try:
-            payload = json.loads(completed.stdout or "{}")
+            payload = json.loads(completed.stdout)
         except json.JSONDecodeError:
-            return [f"{Path(binary).name} returned unreadable JSON; semantic diagnostics were not added."], ""
-        diagnostics = payload.get("generalDiagnostics") or []
-        for item in diagnostics:
-            path = _resolved(Path(str(item.get("file") or "")))
-            file_info = by_path.get(path)
+            return [f"{tool_name} returned unreadable JSON; type diagnostics were not added."], ""
+        for raw_path, line, rule, message, is_missing_import in extract_fn(payload):
+            file_info = by_path.get(_resolved(Path(raw_path)))
             if file_info is None:
                 continue
             matched_diagnostics += 1
-            message = str(item.get("message") or "").strip()
-            if "import" in message.lower() and "could not" in message.lower():
+            if is_missing_import:
                 missing_imports += 1
-            start = (item.get("range") or {}).get("start") or {}
-            line = int(start.get("line") or 0) + 1
-            rule = str(item.get("rule") or item.get("severity") or "diagnostic")
             file_info.findings.append(
                 Finding(
                     path=file_info.relative_path,
                     line=line,
                     symbol=_symbol_at_line(file_info, line),
-                    analyzer=Path(binary).name,
+                    analyzer=tool_name,
                     rule=rule,
                     text=message,
                     evidence="STATIC",
@@ -220,7 +286,7 @@ def apply_pyright(files: dict[str, FileInfo], config: Config) -> tuple[list[str]
         file_info.findings.sort(key=lambda item: (item.analyzer, item.line, item.rule, item.text))
     version = _tool_version(binary)
     note = (
-        f"Semantic index: {Path(binary).name} {version}. "
+        f"Semantic index: {tool_name} {version}. "
         f"Diagnostics: {matched_diagnostics}. Missing-import diagnostics: {missing_imports}. "
         "Reference counts remain name-based."
     )
