@@ -36,13 +36,16 @@ classifiers = [
 ]
 urls = { Homepage = "https://github.com/raamana/distillrepo", Repository = "https://github.com/raamana/distillrepo" }
 dependencies = [
+  "jedi",
+  "radon",
+  "ruff",
   "tomli; python_version < \"3.11\"",
+  "vulture",
 ]
 
 [project.optional-dependencies]
-analysis = ["jedi", "radon", "vulture"]
-review = ["ruff", "basedpyright"]
-dev = ["pytest", "ruff", "basedpyright"]
+typecheck = ["ty"]
+dev = ["pytest", "pytest-cov", "hypothesis", "ty"]
 
 [project.scripts]
 distillrepo = "distillrepo.cli:main"
