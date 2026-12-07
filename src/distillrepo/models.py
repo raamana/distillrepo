@@ -113,7 +113,9 @@ class FileInfo:
     imports: list[str] = field(default_factory=list)
     imported_by: list[str] = field(default_factory=list)
     import_bindings: dict[str, str] = field(default_factory=dict)
+    external_imports: list[str] = field(default_factory=list)
     class_bases: dict[str, list[str]] = field(default_factory=dict)
+    class_fields: dict[str, list[str]] = field(default_factory=dict)
     max_complexity: int = 0
     max_complexity_func: str = ""
     maintainability_index: float = 100.0
@@ -216,6 +218,7 @@ class AnalysisResult:
     supplemental_skipped: list[str] = field(default_factory=list)
     subsystem_dep_lines: list[str] = field(default_factory=list)
     source_to_sink_lines: list[str] = field(default_factory=list)
+    section_tokens: dict[str, int] = field(default_factory=dict)
 
 
 class WriteOutputs(TypedDict):

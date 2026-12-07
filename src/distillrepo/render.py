@@ -5,24 +5,30 @@ from pathlib import Path
 
 from .analysis import LONG_FUNCTION_LINES, compact_python_source, estimate_tokens, module_path_for_config
 from .graphs import resolve_entry_function, subsystem_name
-from .models import AnalysisResult, FileInfo, FunctionInfo, SupplementalFile
+from .models import AnalysisResult, FileInfo, Finding, FunctionInfo, SupplementalFile
+
+_MAX_HOTSPOTS = 20
+_MAX_CONSOLIDATED_LINES = 8
+_MAX_CLASS_FIELDS = 12
+_MAX_EXTERNAL_DEPS = 25
+_LINE_NOTE_RE = re.compile(r"^L(\d+):\s*(.+)$")
 
 
 def render_bundle(result: AnalysisResult) -> str:
     callers = _callers_by_function(result)
+    result.section_tokens = {}
     if result.config.review_mode == "full":
         ordered_files = [result.files[module_path] for module_path in result.ordered_modules]
+        rendered = _render_review_layout(result, ordered_files, callers)
     else:
-        ordered_files = _apply_budgets(result, callers)
-    rendered = _render_review_layout(result, ordered_files, callers)
+        ordered_files = _apply_budgets(result)
+        rendered = _render_architecture_layout(result, ordered_files)
     result.original_tokens = _original_tokens(result)
     result.bundle_tokens = estimate_tokens(rendered)
     return rendered
 
 
-def _apply_budgets(
-    result: AnalysisResult, callers: dict[tuple[str, str], list[str]]
-) -> list[FileInfo]:
+def _apply_budgets(result: AnalysisResult) -> list[FileInfo]:
     ordered = [result.files[module_path] for module_path in result.ordered_modules]
     remaining_chars = result.config.max_chars
     remaining_lines = result.config.max_lines
@@ -31,7 +37,7 @@ def _apply_budgets(
     for file_info in ordered:
         if file_info.inclusion_mode == "excluded":
             continue
-        candidate = _rich_file_block(file_info, callers)
+        candidate = _arch_file_block(file_info)
         body_text = "\n".join(candidate)
         current_tokens = estimate_tokens(body_text)
         current_lines = len(candidate)
@@ -40,7 +46,7 @@ def _apply_budgets(
             remaining_chars, current_chars, remaining_lines, current_lines, remaining_tokens, current_tokens, remaining_files
         ):
             file_info.inclusion_mode = "signature"
-            candidate = _rich_file_block(file_info, callers)
+            candidate = _arch_file_block(file_info)
             body_text = "\n".join(candidate)
             current_tokens = estimate_tokens(body_text)
             current_lines = len(candidate)
@@ -89,13 +95,17 @@ def _entrypoint_label(result: AnalysisResult) -> str:
     return "n/a (library mode)"
 
 
-def _hotspot_lines(hotspots: list[FunctionInfo]) -> list[str]:
+def _hotspot_lines(hotspots: list[FunctionInfo], limit: int = _MAX_HOTSPOTS) -> list[str]:
     if not hotspots:
         return ["- none"]
-    return [
+    shown = hotspots[:limit]
+    lines = [
         f"- {item.module_path}:{item.qualified_name} | score={item.hotspot_score:.1f} | cc={item.cyclomatic_complexity}"
-        for item in hotspots
+        for item in shown
     ]
+    if len(hotspots) > limit:
+        lines.append(f"- ... (+{len(hotspots) - limit} more above threshold)")
+    return lines
 
 
 def _cycle_lines(cycles: list[list[str]]) -> list[str]:
@@ -157,6 +167,170 @@ def _render_review_layout(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _render_architecture_layout(
+    result: AnalysisResult,
+    ordered_files: list[FileInfo],
+) -> str:
+    """Linear, single-pass architecture blueprint with zero symbol-map duplication."""
+    lines: list[str] = []
+    section_tokens: dict[str, int] = {}
+
+    def add_section(bucket: str, block: list[str]) -> None:
+        if not block:
+            return
+        if lines:
+            lines.append("")
+        lines.extend(block)
+        section_tokens[bucket] = section_tokens.get(bucket, 0) + estimate_tokens("\n".join(block))
+
+    add_section("Overview & Hotspots", _layout_header(result))
+    add_section("Overview & Hotspots", _start_here_lines(result))
+
+    parse_errors = [
+        f"- {fi.relative_path}:<module> L1: SyntaxError: {fi.parse_error}"
+        for fi in sorted(result.files.values(), key=lambda item: item.relative_path)
+        if fi.parse_error
+    ]
+    if parse_errors:
+        add_section("Overview & Hotspots", _section("Parse Errors [STATIC]", parse_errors))
+
+    coupling_lines = _coupling_lines(result)
+    if coupling_lines:
+        add_section("Coupling, Hierarchy & External Deps", _section("Architectural Coupling [OBSERVED]", coupling_lines))
+
+    ext_dep_lines = _external_dep_lines(result)
+    if ext_dep_lines:
+        add_section("Coupling, Hierarchy & External Deps", _section("External Dependencies [OBSERVED]", ext_dep_lines))
+
+    hierarchy_lines = _class_hierarchy_lines(result)
+    if hierarchy_lines:
+        add_section("Coupling, Hierarchy & External Deps", _section("Class Hierarchy [OBSERVED]", hierarchy_lines))
+
+    if result.subsystem_dep_lines:
+        add_section("Dependency & Import Graphs", _section("Subsystem Dependencies [OBSERVED]", result.subsystem_dep_lines))
+    add_section("Dependency & Import Graphs", _section("Import Dependency Tree [OBSERVED]", result.import_tree_lines))
+
+    boundary_lines = _boundary_summary_lines(result)
+    if boundary_lines:
+        add_section("Boundaries & Source-to-Sink", _section("Boundaries & Sinks [HEURISTIC]", boundary_lines))
+    if result.source_to_sink_lines:
+        add_section("Boundaries & Source-to-Sink", _section("Source-to-Sink Paths [HEURISTIC]", result.source_to_sink_lines))
+
+    add_section("Call Graph", _section("Call Graph [HEURISTIC]", result.call_graph_lines))
+
+    arch_source = _arch_source_blocks(result, ordered_files)
+    add_section("Modules & Signatures", ["# Source", *arch_source])
+
+    closing_obs = ["# Observations [HEURISTIC]"]
+    if result.observations:
+        closing_obs.extend(f"- {obs}" for obs in result.observations)
+    else:
+        closing_obs.append("- none")
+    if result.warnings:
+        closing_obs.extend(["", "# Analysis Failures", *(f"- {w}" for w in result.warnings)])
+    closing_obs.extend(["", *_review_notes()])
+    add_section("Overview & Hotspots", closing_obs)
+
+    result.section_tokens = section_tokens
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _coupling_lines(result: AnalysisResult) -> list[str]:
+    files = list(result.files.values())
+    if not files:
+        return []
+    lines: list[str] = []
+    foundations = sorted(
+        (fi for fi in files if fi.fan_in > 0),
+        key=lambda fi: (-fi.fan_in, fi.fan_out, fi.relative_path),
+    )[:5]
+    if foundations:
+        items = [
+            f"{fi.module_path} (Ca={fi.fan_in}, Ce={fi.fan_out}, I={fi.fan_out / (fi.fan_in + fi.fan_out):.2f})"
+            for fi in foundations
+        ]
+        lines.append(f"- core/foundation (highest fan-in): {'; '.join(items)}")
+    orchestrators = sorted(
+        (fi for fi in files if fi.fan_out > 0),
+        key=lambda fi: (-fi.fan_out, fi.fan_in, fi.relative_path),
+    )[:5]
+    if orchestrators:
+        items = [
+            f"{fi.module_path} (Ca={fi.fan_in}, Ce={fi.fan_out}, I={fi.fan_out / (fi.fan_in + fi.fan_out):.2f})"
+            for fi in orchestrators
+        ]
+        lines.append(f"- orchestrators (highest fan-out): {'; '.join(items)}")
+    return lines
+
+
+def _external_dep_lines(result: AnalysisResult) -> list[str]:
+    pkg_subsystems: dict[str, set[str]] = {}
+    pkg_counts: dict[str, int] = {}
+    for fi in result.files.values():
+        sub = subsystem_name(fi, result.config.package_name)
+        for dep in fi.external_imports:
+            pkg_counts[dep] = pkg_counts.get(dep, 0) + 1
+            pkg_subsystems.setdefault(dep, set()).add(sub)
+    if not pkg_counts:
+        return []
+    ordered = sorted(pkg_counts.items(), key=lambda item: (-item[1], item[0]))
+    shown = ordered[:_MAX_EXTERNAL_DEPS]
+    lines: list[str] = []
+    for dep, count in shown:
+        subs = sorted(pkg_subsystems[dep])
+        sub_label = ", ".join(subs[:4]) + (f", +{len(subs) - 4}" if len(subs) > 4 else "")
+        noun = "file" if count == 1 else "files"
+        lines.append(f"- {dep} ({count} {noun}: {sub_label})")
+    if len(ordered) > _MAX_EXTERNAL_DEPS:
+        lines.append(f"- ... (+{len(ordered) - _MAX_EXTERNAL_DEPS} more external packages)")
+    return lines
+
+
+def _class_hierarchy_lines(result: AnalysisResult) -> list[str]:
+    entries: list[str] = []
+    for fi in sorted(result.files.values(), key=lambda item: item.relative_path):
+        for class_name in fi.classes:
+            bases = [b for b in fi.class_bases.get(class_name, []) if b and b != "object"]
+            if bases:
+                entries.append(f"- {fi.relative_path}:{class_name}({', '.join(bases)})")
+    return entries
+
+
+def _arch_source_blocks(result: AnalysisResult, ordered_files: list[FileInfo]) -> list[str]:
+    grouped: list[tuple[str, list[FileInfo]]] = []
+    index: dict[str, list[FileInfo]] = {}
+    for file_info in ordered_files:
+        if file_info.inclusion_mode == "excluded":
+            continue
+        key = subsystem_name(file_info, result.config.package_name)
+        if key not in index:
+            index[key] = []
+            grouped.append((key, index[key]))
+        index[key].append(file_info)
+    blocks: list[tuple[FileInfo, list[str]]] = [
+        (file_info, _arch_file_block(file_info))
+        for _, files in grouped
+        for file_info in files
+    ]
+    if not blocks:
+        return ["# No files included."]
+    return _render_blocks_with_checkpoint(result, blocks, -1, [])
+
+
+def _arch_file_block(file_info: FileInfo) -> list[str]:
+    header = [
+        f"# FILE: {file_info.relative_path}",
+        f"# MODULE: {file_info.module_path}",
+        f"# MODE: {file_info.inclusion_mode}",
+        f"# IMPORTS: {', '.join(file_info.imports) if file_info.imports else 'none'}",
+        f"# IMPORTED BY: {', '.join(file_info.imported_by) if file_info.imported_by else 'none'}",
+    ]
+    if file_info.external_imports:
+        header.append(f"# EXTERNAL: {', '.join(file_info.external_imports)}")
+    body = _summary_lines(file_info) if file_info.inclusion_mode == "summary" else _signature_lines(file_info)
+    return header + [""] + body
+
+
 def _layout_header(result: AnalysisResult) -> list[str]:
     analyzers = (
         f"jedi={'on' if result.config.use_jedi else 'off'}"
@@ -172,7 +346,7 @@ def _layout_header(result: AnalysisResult) -> list[str]:
             else "verbatim"
         )
     else:
-        fidelity = "architecture (signatures and docstrings only)"
+        fidelity = "architecture (linear blueprint: coupling, dependencies, class hierarchy, data models, signatures)"
     lines = [
         "# Distillrepo Review Bundle",
         (
@@ -412,11 +586,7 @@ def _closing_lines(result: AnalysisResult, compact_map_lines: list[str]) -> list
     lines.append("")
     lines.append("# Analyzer Findings [STATIC]")
     if findings:
-        for finding in findings:
-            location = f"{finding.path}:{finding.symbol}" if finding.symbol else finding.path
-            lines.append(
-                f"- {finding.analyzer} {finding.rule} {location} L{finding.line}: {finding.text}"
-            )
+        lines.extend(_consolidate_findings(findings, include_path=True))
     else:
         lines.append("- none")
     if result.warnings:
@@ -428,6 +598,59 @@ def _closing_lines(result: AnalysisResult, compact_map_lines: list[str]) -> list
     return lines
 
 
+def _format_line_refs(line_numbers: list[int]) -> str:
+    unique = sorted(set(line_numbers))
+    if len(unique) == 1:
+        return f"L{unique[0]}"
+    if len(unique) <= _MAX_CONSOLIDATED_LINES:
+        joined = ", ".join(f"L{n}" for n in unique)
+        return f"({len(unique)}x: {joined})"
+    joined = ", ".join(f"L{n}" for n in unique[:_MAX_CONSOLIDATED_LINES])
+    return f"({len(unique)}x: {joined}, +{len(unique) - _MAX_CONSOLIDATED_LINES} more)"
+
+
+def _consolidate_findings(findings: list[Finding], *, include_path: bool) -> list[str]:
+    grouped: dict[tuple[str, str, str, str], list[tuple[int, str]]] = {}
+    for finding in findings:
+        key = (finding.path, finding.analyzer, finding.rule, finding.text)
+        grouped.setdefault(key, []).append((finding.line, finding.symbol))
+    ordered = sorted(
+        grouped.items(),
+        key=lambda item: (item[0][0], min(ln for ln, _ in item[1]), item[0][1], item[0][2], item[0][3]),
+    )
+    out: list[str] = []
+    for (path, analyzer, rule, text), occurrences in ordered:
+        lines = sorted({ln for ln, _ in occurrences})
+        if include_path:
+            if len(lines) == 1:
+                symbol = next((sym for _, sym in occurrences if sym), "")
+                location = f"{path}:{symbol}" if symbol else path
+                out.append(f"- {analyzer} {rule} {location} L{lines[0]}: {text}")
+            else:
+                out.append(f"- {analyzer} {rule} {path} {_format_line_refs(lines)}: {text}")
+        else:
+            out.append(f"#   {analyzer} {rule} {_format_line_refs(lines)}: {text}")
+    return out
+
+
+def _consolidate_line_notes(notes: list[str]) -> list[tuple[list[int], str]]:
+    grouped: dict[str, list[int]] = {}
+    order: list[str] = []
+    unmatched: list[tuple[list[int], str]] = []
+    for note in notes:
+        match = _LINE_NOTE_RE.match(note)
+        if not match:
+            unmatched.append(([], note))
+            continue
+        lineno = int(match.group(1))
+        msg = match.group(2)
+        if msg not in grouped:
+            grouped[msg] = []
+            order.append(msg)
+        grouped[msg].append(lineno)
+    return [(grouped[msg], msg) for msg in order] + unmatched
+
+
 def _pre_flag_summary_lines(result: AnalysisResult) -> list[str]:
     lines: list[str] = []
     for file_info in sorted(result.files.values(), key=lambda item: item.relative_path):
@@ -435,8 +658,13 @@ def _pre_flag_summary_lines(result: AnalysisResult) -> list[str]:
             lines.append(f"- {file_info.relative_path}:<module> L1: SyntaxError: {file_info.parse_error}")
     for file_info in sorted(result.files.values(), key=lambda item: item.relative_path):
         for function in sorted(file_info.functions.values(), key=lambda item: item.lineno):
-            for note in function.pre_flags:
-                lines.append(f"- {file_info.relative_path}:{function.qualified_name} {note}")
+            for line_nums, msg in _consolidate_line_notes(function.pre_flags):
+                if line_nums:
+                    lines.append(
+                        f"- {file_info.relative_path}:{function.qualified_name} {_format_line_refs(line_nums)}: {msg}"
+                    )
+                else:
+                    lines.append(f"- {file_info.relative_path}:{function.qualified_name} {msg}")
     return lines
 
 
@@ -455,7 +683,6 @@ def _rich_file_block(
     callers: dict[tuple[str, str], list[str]],
     compact: bool = True,
 ) -> list[str]:
-    inline_full_body = file_info.inclusion_mode == "full"
     header = [
         f"# FILE: {file_info.relative_path}",
         f"# MODULE: {file_info.module_path}",
@@ -465,17 +692,13 @@ def _rich_file_block(
     ]
     caller_lines = _caller_lines(file_info, callers)
     header.extend(_fact_lines("# CALLERS:", caller_lines))
-    header.extend(_fact_lines("# SWALLOWED EXCEPTIONS", _function_fact_lines(file_info, "swallowed_handlers")))
-    header.extend(_fact_lines("# PRE-FLAGS", _function_fact_lines(file_info, "pre_flags")))
-    if not inline_full_body:
-        header.extend(_fact_lines("# RAISES", _function_fact_lines(file_info, "raises")))
-        header.extend(_fact_lines("# HANDLERS", _function_fact_lines(file_info, "handlers")))
-        header.extend(_fact_lines("# UNREAD", _unread_lines(file_info)))
+    header.extend(_fact_lines("# SWALLOWED EXCEPTIONS", _consolidated_function_line_facts(file_info, "swallowed_handlers")))
+    header.extend(_fact_lines("# PRE-FLAGS", _consolidated_function_line_facts(file_info, "pre_flags")))
     header.extend(_fact_lines("# GLOBALS", _function_fact_lines(file_info, "declared_globals")))
     header.extend(_fact_lines("# NONLOCALS", _function_fact_lines(file_info, "declared_nonlocals")))
     header.extend(_fact_lines("# OVERRIDES", _override_lines(file_info)))
     header.extend(_fact_lines("# FINDINGS", _finding_lines(file_info)))
-    body = _layout_body(file_info, compact=compact)
+    body = _annotated_source_lines(file_info, compact=compact)
     return header + [""] + body
 
 
@@ -522,14 +745,6 @@ def _function_fact_lines(file_info: FileInfo, attribute: str) -> list[str]:
     return lines
 
 
-def _unread_lines(file_info: FileInfo) -> list[str]:
-    lines: list[str] = []
-    for function in sorted(file_info.functions.values(), key=lambda item: item.lineno):
-        for note in function.unread_notes:
-            lines.append(f"#   {function.qualified_name}: {note}")
-    return lines
-
-
 def _override_lines(file_info: FileInfo) -> list[str]:
     lines: list[str] = []
     for function in sorted(file_info.functions.values(), key=lambda item: item.lineno):
@@ -538,25 +753,25 @@ def _override_lines(file_info: FileInfo) -> list[str]:
     return lines
 
 
+def _consolidated_function_line_facts(file_info: FileInfo, attribute: str) -> list[str]:
+    lines: list[str] = []
+    for function in sorted(file_info.functions.values(), key=lambda item: item.lineno):
+        for line_nums, msg in _consolidate_line_notes(getattr(function, attribute)):
+            if line_nums:
+                lines.append(f"#   {function.qualified_name} {_format_line_refs(line_nums)}: {msg}")
+            else:
+                lines.append(f"#   {function.qualified_name}: {msg}")
+    return lines
+
+
 def _finding_lines(file_info: FileInfo) -> list[str]:
-    return [
-        f"#   {finding.analyzer} {finding.rule} L{finding.line}: {finding.text}"
-        for finding in file_info.findings
-    ]
+    return _consolidate_findings(file_info.findings, include_path=False)
 
 
 def _fact_lines(title: str, lines: list[str]) -> list[str]:
     if not lines:
         return []
     return [title, *lines]
-
-
-def _layout_body(file_info: FileInfo, compact: bool = True) -> list[str]:
-    if file_info.inclusion_mode == "full":
-        return _annotated_source_lines(file_info, compact=compact)
-    if file_info.inclusion_mode == "summary":
-        return _summary_lines(file_info)
-    return _signature_lines(file_info)
 
 
 def _map_line_index(line_map: dict[int, int], lineno: int, *, prefer_after: bool) -> int | None:
@@ -611,11 +826,21 @@ def _leading_whitespace(line: str) -> str:
 
 
 def _boundary_summary_lines(result: AnalysisResult) -> list[str]:
-    grouped: dict[str, list[str]] = {}
+    grouped: dict[str, dict[tuple[str, str], list[int]]] = {}
     for file_info in sorted(result.files.values(), key=lambda item: item.relative_path):
         for category, lineno, label in file_info.boundaries:
-            grouped.setdefault(category, []).append(f"{file_info.relative_path} L{lineno} {label}")
-    return [f"- {category}: {', '.join(items)}" for category, items in sorted(grouped.items())]
+            grouped.setdefault(category, {}).setdefault((file_info.relative_path, label), []).append(lineno)
+    out: list[str] = []
+    for category, by_target in sorted(grouped.items()):
+        items: list[str] = []
+        for (rel_path, label), line_nums in sorted(by_target.items(), key=lambda item: (item[0][0], min(item[1]), item[0][1])):
+            unique = sorted(set(line_nums))
+            if len(unique) == 1:
+                items.append(f"{rel_path} L{unique[0]} {label}")
+            else:
+                items.append(f"{rel_path} {label} {_format_line_refs(unique)}")
+        out.append(f"- {category}: {', '.join(items)}")
+    return out
 
 
 def _callers_by_function(result: AnalysisResult) -> dict[tuple[str, str], list[str]]:
@@ -639,23 +864,37 @@ def _section(title: str, body: list[str]) -> list[str]:
     return [f"# {title}", *body]
 
 
+def _class_field_lines(file_info: FileInfo, class_name: str, indent: str = "    ") -> list[str]:
+    fields = file_info.class_fields.get(class_name, [])
+    if not fields:
+        return []
+    shown = [f"{indent}{field}" for field in fields[:_MAX_CLASS_FIELDS]]
+    if len(fields) > _MAX_CLASS_FIELDS:
+        shown.append(f"{indent}# ... (+{len(fields) - _MAX_CLASS_FIELDS} more fields)")
+    return shown
+
+
 def _summary_lines(file_info: FileInfo) -> list[str]:
     lines = ["# Summary"]
     if file_info.module_docstring:
         lines.append(f'"""{_short_doc(file_info.module_docstring, limit=90, max_lines=2)}"""')
-    if file_info.imports:
-        lines.append(f"# Internal imports: {', '.join(file_info.imports)}")
     methods_by_class: dict[str, list[FunctionInfo]] = {}
     for function in file_info.functions.values():
         if function.class_name:
             methods_by_class.setdefault(function.class_name, []).append(function)
     for class_name in file_info.classes:
         bases = ", ".join(file_info.class_bases.get(class_name, [])) or "object"
-        lines.append(f"class {class_name}({bases}): ...")
-        for function in sorted(methods_by_class.get(class_name, []), key=lambda item: item.lineno):
-            lines.append(f"    {function.signature_text}: ...")
-            if function.docstring:
-                lines.append(f'    """{_short_doc(function.docstring, limit=72, max_lines=1)}"""')
+        field_lines = _class_field_lines(file_info, class_name)
+        methods = sorted(methods_by_class.get(class_name, []), key=lambda item: item.lineno)
+        if field_lines or methods:
+            lines.append(f"class {class_name}({bases}):")
+            lines.extend(field_lines)
+            for function in methods:
+                lines.append(f"    {function.signature_text}: ...")
+                if function.docstring:
+                    lines.append(f'    """{_short_doc(function.docstring, limit=72, max_lines=1)}"""')
+        else:
+            lines.append(f"class {class_name}({bases}): ...")
     for function in sorted(file_info.functions.values(), key=lambda item: item.lineno):
         if function.class_name is not None:
             continue
@@ -671,7 +910,12 @@ def _signature_lines(file_info: FileInfo) -> list[str]:
         lines.append(f'"""{_short_doc(file_info.module_docstring, limit=70, max_lines=1)}"""')
     for class_name in file_info.classes:
         bases = ", ".join(file_info.class_bases.get(class_name, [])) or "object"
-        lines.append(f"class {class_name}({bases}): ...")
+        field_lines = _class_field_lines(file_info, class_name)
+        if field_lines:
+            lines.append(f"class {class_name}({bases}):")
+            lines.extend(field_lines)
+        else:
+            lines.append(f"class {class_name}({bases}): ...")
     for function in sorted(file_info.functions.values(), key=lambda item: item.lineno):
         lines.append(f"{function.signature_text}: ...")
     return lines

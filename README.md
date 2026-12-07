@@ -67,11 +67,13 @@ Every run executes built-in AST + graph analysis **and automatically runs fast e
 - **Per-file bug signals:** Swallowed exceptions (`bare except`, `except ...: pass`), unread parameters on long functions, method overrides, and cross-file callers.
 - **Architectural & security structure:** Import cycles, subsystem dependency cycles, `# Boundaries & Sinks [HEURISTIC]`, and multi-hop `# Source-to-Sink Paths [HEURISTIC]` traced over the call graph.
 - **Automatic external analyzers (when installed in `PATH`):**
-  - **Ruff** (`F, B, PLE, S, BLE, selected TRY, ASYNC` — Flake8, Bugbear, Pylint errors in Rust, Bandit security, blind-except, async rules). Disable with `--no-ruff`.
+  - **Ruff** (`F, B, PLE, S, BLE, ASYNC` with `B006, B023, S101` ignored — real bug, security, blind-except, and async checks without stylistic `TRY*` spam; repeated identical findings per file are consolidated into a single line listing all line numbers). Disable with `--no-ruff`.
   - **Type checker** (auto-detects `ty` → `pyrefly` → `basedpyright` → `pyright`). Disable with `--no-typecheck`.
   - **Jedi** (cross-file call resolution), **Radon** (cyclomatic complexity & maintainability), **Vulture** (unused-code candidates). Disable with `--no-jedi`, `--no-radon`, `--no-vulture`.
 - **Independent disk-truth verification (ON by default):**
-  - After writing the bundle, [`audit.py`](src/distillrepo/audit.py) independently re-parses the bundle against files on disk (without sharing code with the analyzer or renderer) to verify **node-for-node AST equivalence** in default compact `full` mode (including folded constant-table element counts and boundary items) — or byte-for-byte equality under `--verbatim` — plus disk-verified `path:symbol` consistency across all three maps, valid `# Static Pre-Flags` line numbers, `SyntaxError` reporting, `# IMPORTS` ↔ `# IMPORTED BY` symmetry, and secret/path confinement. Disable with `--no-verify`.
+  - After writing the bundle, [`audit.py`](src/distillrepo/audit.py) independently re-parses the bundle against files on disk (without sharing code with the analyzer or renderer) to verify:
+    - **`full` mode:** **node-for-node AST equivalence** in default compact mode (including folded constant-table counts and boundary items) or byte-for-byte equality under `--verbatim`, `path:symbol` consistency across all three maps, valid `# Static Pre-Flags` line numbers (including consolidated multi-line entries), `SyntaxError` reporting, `# IMPORTS` ↔ `# IMPORTED BY` symmetry, and secret/path confinement.
+    - **`architecture` mode:** 100% class/function symbol fidelity and completeness for every included module block against disk AST, `# Class Hierarchy [OBSERVED]` accuracy, `# Parse Errors [STATIC]` reporting, `# IMPORTS` ↔ `# IMPORTED BY` symmetry, and absence of redundant map sections. Disable with `--no-verify`.
 
 ---
 
@@ -85,7 +87,13 @@ Every run executes built-in AST + graph analysis **and automatically runs fast e
    - Folds giant pure-constant data containers (`dict`/`list`/`tuple`/`set` with ≥40 items and ≥1 KB) to their first 2 + `"__distill_omitted__": N` + last 1 item — valid Python syntax, zero loss of code logic.
    - Collapses excess blank lines and trailing whitespace outside string and f-string literals.
    - Pass **`--verbatim`** to disable compaction and preserve every character, comment, and docstring verbatim.
-2. **`architecture` (`--review-mode architecture`):** Structure-only view containing all maps, graphs, subsystem cycles, boundaries, source-to-sink paths, static pre-flags, and module/class/function signatures + docstrings — with zero function bodies and no supplemental body dumps (typically 5x–20x smaller). Ideal for onboarding onto a 1M+ token repo or doing Pass 1 before running `full` on a specific `--include-path` subsystem.
+2. **`architecture` (`--review-mode architecture`):** A **linear, single-pass architectural blueprint** (typically **4×–33× smaller** than raw source, with zero 4× symbol-map duplication and no lint spam). Informed by static-analysis Code Property Graph & Software Architecture Recovery research, it surfaces:
+   - **`# Architectural Coupling [OBSERVED]`:** Core/foundation modules (`Ca` fan-in) and orchestrators (`Ce` fan-out) with Robert Martin instability (`I = Ce / (Ca + Ce)`).
+   - **`# External Dependencies [OBSERVED]`:** Third-party packages mapped to subsystems (excluding stdlib & internal modules).
+   - **`# Class Hierarchy [OBSERVED]`:** Explicit inheritance relationships across the codebase.
+   - **Data Models & Schemas:** Typed fields on `@dataclass`, Pydantic `BaseModel`, `TypedDict`, `NamedTuple`, `Enum`, and ORM models rendered inside each class signature (up to 12 fields per class).
+   - **Topology & Flows:** Top-20 `# Hotspots`, `# Cycles`, `# Subsystem Dependencies`, `# Import Dependency Tree`, consolidated `# Boundaries & Sinks`, `# Source-to-Sink Paths`, `# Call Graph`, and one linear subsystem-grouped pass of module signatures & 1-line docstrings.
+   - Prints a **100.0% section-by-section `Bundle composition`** in the CLI so you can see where every token goes. Ideal for onboarding onto a 1M+ token repo or doing Pass 1 before running `full` on a specific `--include-path` subsystem.
 
 ---
 
@@ -148,20 +156,22 @@ By default, `distillrepo` automatically selects **Git-tracked files** whenever t
 
 ## Real-World Verification Benchmarks
 
-Verified across **106 real open-source Python repositories** passing independent disk-truth **AST-equivalence auditing** with zero stderr (`scipy`, `numpy`, `scikit-learn`, `statsmodels`, `matplotlib`, `networkx`, `pydicom`, `nilearn`, `dipy`, `rich`, `adk-python`, `pydantic-ai`, `openai-agents-python`, `giskard`, `the-algorithm`, `hatch`, `datalad`, `xgboost`, `auto-sklearn`, etc.):
+Verified across **106 real open-source Python repositories** passing independent disk-truth auditing with zero stderr (`scipy`, `numpy`, `scikit-learn`, `statsmodels`, `matplotlib`, `networkx`, `pydicom`, `nilearn`, `dipy`, `rich`, `adk-python`, `pydantic-ai`, `openai-agents-python`, `giskard`, `the-algorithm`, `hatch`, `datalad`, `xgboost`, `auto-sklearn`, etc.):
 
-| Repo | Original Tokens | Verbatim Bundle | Compact Bundle (Default) | Saved vs Verbatim | vs Raw Repo | AST Audit |
+### `full` Mode (AST-Equivalent Compact Default vs Verbatim) & `architecture` Mode
+
+| Repo | Original Tokens | `full` (Verbatim) | `full` (Compact Default) | `architecture` Blueprint | `architecture` Compression | Audit (`full` & `arch`) |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `pydicom` | 897,554 | 985,215 | 411,022 | **−58.3%** | **−54.2%** | OK |
-| `networkx` | 1,350,300 | 1,638,353 | 991,121 | **−39.5%** | **−26.6%** | OK |
-| `nilearn` | 630,702 | 757,659 | 584,738 | **−22.8%** | **−7.3%** | OK |
-| `dipy` | 923,908 | 1,114,937 | 895,706 | **−19.7%** | **−3.1%** | OK |
-| `adk-python` | 309,386 | 478,996 | 401,100 | **−16.3%** | +29.6% | OK |
-| `rich` | 839,324 | 949,685 | 806,071 | **−15.1%** | **−4.0%** | OK |
-| `pydantic-ai` | 1,059,099 | 1,493,176 | 1,340,821 | **−10.2%** | +26.6% | OK |
-| `scikit-learn` | 2,420,134 | — | 2,173,281 | — | **−10.2%** | OK |
-| `scipy` | 4,962,932 | — | 4,723,860 | — | **−4.8%** | OK |
-| `pingouin` | 190,532 | — | 138,148 | — | **−27.5%** | OK |
+| `pydicom` | 897,554 | 985,215 | 405,738 (**−58.8%**) | 27,109 | **33.1×** (3.0%) | OK |
+| `rich` | 839,324 | 949,685 | 790,184 (**−16.8%**) | 44,057 | **19.1×** (5.2%) | OK |
+| `networkx` | 1,350,300 | 1,638,353 | 979,350 (**−40.2%**) | 84,143 | **16.0×** (6.2%) | OK |
+| `dipy` | 923,908 | 1,114,937 | 870,242 (**−21.9%**) | 63,089 | **14.6×** (6.8%) | OK |
+| `scikit-learn` | 2,420,134 | — | 2,114,395 | 175,256 | **13.8×** (7.2%) | OK |
+| `nilearn` | 630,702 | 757,659 | 572,315 (**−24.5%**) | 47,507 | **13.3×** (7.5%) | OK |
+| `openai-agents-python` | 946,994 | — | 1,189,247 | 127,973 | **7.4×** (13.5%) | OK |
+| `pydantic-ai` | 1,059,099 | 1,493,176 | 1,296,515 (**−13.2%**) | 170,902 | **6.2×** (16.1%) | OK |
+| `distillrepo` | 63,356 | 89,510 | 88,324 (**−1.3%**) | 10,803 | **5.8×** (17.2%) | OK |
+| `adk-python` | 309,386 | 478,996 | 385,018 (**−19.6%**) | 76,608 | **4.0×** (24.8%) | OK |
 
 ---
 

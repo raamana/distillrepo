@@ -4,6 +4,7 @@ import ast
 import importlib.util
 import io
 import re
+import sys
 import tokenize
 import warnings
 from pathlib import Path
@@ -24,13 +25,21 @@ def analyze_files(paths: list[Path], config: Config) -> dict[str, FileInfo]:
         files[module_path] = file_info
 
     known_modules = set(files)
+    known_top_levels = {m.split(".")[0] for m in known_modules} | {config.package_name.split(".")[0]}
+    stdlib_names = getattr(sys, "stdlib_module_names", frozenset()) | {"__future__"}
     for file_info in files.values():
         normalized: set[str] = set()
+        external: set[str] = set()
         for target in file_info.imports:
             module = _normalize_to_known_module(target, known_modules)
             if module is not None:
                 normalized.add(module)
+            else:
+                top = target.split(".", 1)[0]
+                if top and top.isidentifier() and top not in stdlib_names and top not in known_top_levels:
+                    external.add(top)
         file_info.imports = sorted(normalized)
+        file_info.external_imports = sorted(external)
     assign_cross_file_references(files)
     assign_override_notes(files)
     return files
@@ -125,6 +134,7 @@ class ModuleAnalyzer(ast.NodeVisitor):
         qualified = ".".join([*self.class_stack, node.name])
         self.file_info.classes.append(qualified)
         self.file_info.class_bases[qualified] = [safe_unparse(base) for base in node.bases]
+        self.file_info.class_fields[qualified] = _extract_class_fields(node)
         self.file_info.class_spans[qualified] = (
             node.lineno,
             getattr(node, "end_lineno", None) or node.lineno,
@@ -654,6 +664,40 @@ def _normalize_to_known_module(target: str, known_modules: set[str]) -> str | No
             break
         candidate = candidate.rsplit(".", 1)[0]
     return None
+
+
+_SCHEMA_BASE_HINTS = frozenset(
+    {"Enum", "IntEnum", "StrEnum", "Flag", "Model", "BaseModel", "Base", "DeclarativeBase", "SQLModel", "NamedTuple", "TypedDict"}
+)
+_SCHEMA_CALL_HINTS = frozenset(
+    {"Column", "mapped_column", "Field", "relationship", "ForeignKey", "CharField", "IntegerField", "BooleanField", "TextField", "DateTimeField", "UUIDField"}
+)
+
+
+def _extract_class_fields(node: ast.ClassDef) -> list[str]:
+    base_tails = {safe_unparse(base).split("[", 1)[0].rsplit(".", 1)[-1] for base in node.bases}
+    is_schema_class = bool(base_tails & _SCHEMA_BASE_HINTS)
+    fields: list[str] = []
+    for stmt in node.body:
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            name = stmt.target.id
+            if name.startswith("__") and name.endswith("__"):
+                continue
+            ann = safe_unparse(stmt.annotation)
+            if len(ann) > 56:
+                ann = ann[:53].rstrip() + "..."
+            fields.append(f"{name}: {ann}")
+        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            name = stmt.targets[0].id
+            if name.startswith("_"):
+                continue
+            if is_schema_class:
+                fields.append(name)
+            elif isinstance(stmt.value, ast.Call):
+                call_tail = call_name(stmt.value.func).rsplit(".", 1)[-1]
+                if call_tail in _SCHEMA_CALL_HINTS:
+                    fields.append(f"{name} = {call_tail}(...)")
+    return fields
 
 
 def call_name(node: ast.AST) -> str:

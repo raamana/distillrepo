@@ -62,7 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Bundle mode (default: full). "
             "full=AST-equivalent compacted source (pass --verbatim for raw source) plus static-analysis maps, pre-flags, boundaries, and lost-in-the-middle anchors; "
-            "architecture=structure-only map (signatures, docstrings, graphs, boundaries, and pre-flags; zero function bodies)."
+            "architecture=linear structural blueprint (coupling, external deps, class hierarchy, data models, graphs, boundaries, and signatures; zero function bodies or lint spam)."
         ),
     )
     parser.add_argument(
@@ -658,7 +658,8 @@ def _print_summary(result: AnalysisResult, bundle_path: Path) -> None:
     print(f"Original size: {original_tokens:,} tokens")
     print(f"Bundle size: {bundle_tokens:,} tokens")
     if result.config.review_mode == "full" and overhead_tokens:
-        print(f"Analysis overhead: +{overhead_tokens:,} tokens ({retained_percent:.1f}% of original size)")
+        overhead_percent = (overhead_tokens / original_tokens * 100.0) if original_tokens else 0.0
+        print(f"Analysis overhead: +{overhead_tokens:,} tokens (+{overhead_percent:.1f}%)")
     else:
         print(f"Saved: {saved_tokens:,} tokens ({saved_percent:.1f}%)")
         print(f"Retained: {retained_percent:.1f}% of estimated original tokens")
@@ -737,6 +738,13 @@ def _print_token_breakdown(result: AnalysisResult, top_n: int = 5) -> None:
         print(f"Bundle composition (100.0% of {comp_total:,} bundle tokens):")
         for label, tokens, pct in _percentages_summing_to_100(comp_rows, comp_total):
             print(f"  - {label}: {tokens:,} ({pct:.1f}%)")
+    elif result.config.review_mode == "architecture" and result.section_tokens:
+        sec_rows = sorted(result.section_tokens.items(), key=lambda item: (-item[1], item[0]))
+        sec_total = sum(tokens for _, tokens in sec_rows)
+        if sec_total > 0:
+            print(f"Bundle composition (100.0% of {sec_total:,} bundle tokens):")
+            for label, tokens, pct in _percentages_summing_to_100(sec_rows, sec_total):
+                print(f"  - {label}: {tokens:,} ({pct:.1f}%)")
 
 
 def _dir_bucket(relative_path: str) -> str:

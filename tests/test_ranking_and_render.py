@@ -124,30 +124,69 @@ class RankingAndBudgetRenderTests(unittest.TestCase):
             res = analyze(cfg)
             res.semantic_note = "Semantic index: basedpyright 1.29.0. Diagnostics: 1."
             res.warnings.append("Sample analyzer warning")
-            res.supplemental_skipped.append("big.bin: binary or non-UTF-8")
-            res.files["pkg.core"].findings.append(
-                Finding(
-                    path="core.py",
-                    line=20,
-                    symbol="process",
-                    analyzer="ruff",
-                    rule="TRY003",
-                    text="Avoid specifying long messages outside exception class",
-                    evidence="STATIC",
-                )
-            )
             bundle = render_bundle(res)
             included = [fi for fi in res.files.values() if fi.inclusion_mode != "excluded"]
             self.assertLessEqual(len(included), 3)
-            self.assertIn("# Analyzer Findings [STATIC]", bundle)
-            self.assertIn("ruff TRY003 core.py:process L20", bundle)
+            # Architecture mode omits noisy lint findings and redundant maps, keeps failures & structural sections
+            self.assertNotIn("# Analyzer Findings [STATIC]", bundle)
+            self.assertNotIn("# Repo Map", bundle)
+            self.assertNotIn("# Midpoint", bundle)
+            self.assertNotIn("# Closing Index", bundle)
+            self.assertIn("# Architectural Coupling [OBSERVED]", bundle)
             self.assertIn("# Analysis Failures", bundle)
             self.assertIn("Sample analyzer warning", bundle)
-            self.assertIn("# Skipped Supplemental Files", bundle)
             self.assertIn("# Semantic index: basedpyright", bundle)
-            if res.files["pkg.core"].inclusion_mode in {"summary", "signature"}:
-                self.assertIn("# RAISES", bundle)
-                self.assertIn("# HANDLERS", bundle)
+            self.assertTrue(res.section_tokens)
+
+            # Full mode consolidates repeated findings, boundaries, pre-flags, and caps hotspots
+            full_cfg = Config(
+                package_root=pkg,
+                package_name="pkg",
+                entry_point_module="cli.py",
+                entry_point_function="main",
+                review_mode="full",
+                use_jedi=False,
+                use_radon=False,
+                use_vulture=False,
+                use_ruff=False,
+                use_pyright=False,
+                analysis_kind="application",
+            )
+            full_res = analyze(full_cfg)
+            full_res.supplemental_skipped.append("big.bin: binary or non-UTF-8")
+            for ln in range(10, 21):
+                full_res.files["pkg.core"].findings.append(
+                    Finding(
+                        path="core.py",
+                        line=ln,
+                        symbol="process",
+                        analyzer="ruff",
+                        rule="BLE001",
+                        text="Do not catch blind exception",
+                        evidence="STATIC",
+                    )
+                )
+            full_res.files["pkg.core"].findings.append(
+                Finding(
+                    path="core.py",
+                    line=5,
+                    symbol="process",
+                    analyzer="ruff",
+                    rule="F841",
+                    text="Local variable unused",
+                    evidence="STATIC",
+                )
+            )
+            full_res.files["pkg.core"].boundaries.extend(
+                [("db", 12, "cursor.execute"), ("db", 24, "cursor.execute"), ("http", 30, "requests.get")]
+            )
+            full_bundle = render_bundle(full_res)
+            self.assertIn("# Analyzer Findings [STATIC]", full_bundle)
+            self.assertIn("ruff BLE001 core.py (11x: L10, L11, L12, L13, L14, L15, L16, L17, +3 more): Do not catch blind exception", full_bundle)
+            self.assertIn("ruff F841 core.py:process L5: Local variable unused", full_bundle)
+            self.assertIn("core.py cursor.execute (2x: L12, L24)", full_bundle)
+            self.assertIn("core.py L30 requests.get", full_bundle)
+            self.assertIn("# Skipped Supplemental Files", full_bundle)
 
             # Budget of 1 char excludes all files cleanly -> "# No files included."
             tiny_cfg = Config(

@@ -370,6 +370,155 @@ class DogfoodingAndAuditorTests(unittest.TestCase):
             self.assertIn("# Source fidelity: verbatim", verb_text)
             self.assertIn("# License boilerplate header", verb_text)
 
+    def test_architecture_blueprint_features_auditor_and_consolidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "pkg"
+            pkg.mkdir()
+            (pkg / "__init__.py").write_text("", encoding="utf-8")
+            extra_fields = "\n".join(f"    f{i}: int" for i in range(14))
+            (pkg / "models.py").write_text(
+                "from dataclasses import dataclass\n"
+                "from enum import Enum\n"
+                "import httpx\n\n"
+                "class Status(Enum):\n"
+                "    OPEN = 'open'\n"
+                "    CLOSED = 'closed'\n\n"
+                "class TableRow:\n"
+                "    id = Column(int)\n\n"
+                "@dataclass\n"
+                "class WideRecord:\n"
+                f"{extra_fields}\n"
+                "    long_ann: dict[str, list[tuple[int, str, float, bytes, bool, object]]]\n",
+                encoding="utf-8",
+            )
+            (pkg / "service.py").write_text(
+                "import time\n"
+                "from .models import Status, WideRecord\n\n"
+                "class SpecialRecord(WideRecord):\n"
+                "    tag: str\n\n"
+                "async def worker(items=[]):\n"
+                "    time.sleep(1)\n"
+                "    time.sleep(2)\n"
+                "    try:\n"
+                "        x = 1\n"
+                "    except ValueError:\n"
+                "        pass\n"
+                "    try:\n"
+                "        y = 2\n"
+                "    except ValueError:\n"
+                "        pass\n"
+                "    return Status.OPEN\n",
+                encoding="utf-8",
+            )
+            (pkg / "broken.py").write_text("def bad(:\n    pass\n", encoding="utf-8")
+            (pkg / "cli.py").write_text(
+                "from .service import worker\n\ndef main():\n    return worker()\n",
+                encoding="utf-8",
+            )
+
+            # Architecture CLI run with section-by-section composition + independent architecture audit
+            out_arch = Path(tmp) / "arch.py"
+            buf_a = io.StringIO()
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "distillrepo",
+                        str(pkg),
+                        "--no-git",
+                        "--review-mode",
+                        "architecture",
+                        "--no-jedi",
+                        "--no-radon",
+                        "--no-vulture",
+                        "--no-ruff",
+                        "--no-typecheck",
+                        "--output",
+                        str(out_arch),
+                    ],
+                ),
+                redirect_stdout(buf_a),
+            ):
+                rc = cli.main()
+            self.assertEqual(rc, 0)
+            stdout_a = buf_a.getvalue()
+            self.assertIn("Bundle composition", stdout_a)
+            self.assertIn("Modules & Signatures", stdout_a)
+            self.assertIn("Audit: OK", stdout_a)
+
+            arch_text = out_arch.read_text(encoding="utf-8")
+            self.assertIn("# Architectural Coupling [OBSERVED]", arch_text)
+            self.assertIn("# External Dependencies [OBSERVED]", arch_text)
+            self.assertIn("- httpx (1 file:", arch_text)
+            self.assertIn("# Class Hierarchy [OBSERVED]", arch_text)
+            self.assertIn("- service.py:SpecialRecord(WideRecord)", arch_text)
+            self.assertIn("# Parse Errors [STATIC]", arch_text)
+            self.assertIn("OPEN", arch_text)
+            self.assertIn("id = Column(...)", arch_text)
+            self.assertIn("(+3 more fields)", arch_text)
+            self.assertNotIn("# Repo Map", arch_text)
+            self.assertNotIn("# Midpoint", arch_text)
+            self.assertNotIn("# Closing Index", arch_text)
+
+            # Independent architecture auditor checks
+            arch_report = audit_bundle(arch_text, pkg)
+            self.assertTrue(arch_report.ok, arch_report.issues)
+            self.assertGreater(arch_report.symbols_checked, 0)
+
+            # Tamper architecture bundle: inject hallucinated def, drop real def, fake hierarchy, redundant Midpoint
+            r_extra = audit_bundle(arch_text.replace("def main(): ...", "def main(): ...\ndef ghost(): ..."), pkg)
+            self.assertFalse(r_extra.ok)
+            self.assertTrue(any("not on disk" in i for i in r_extra.issues))
+
+            r_miss = audit_bundle(arch_text.replace("def main(): ...\n", ""), pkg)
+            self.assertFalse(r_miss.ok)
+            self.assertTrue(any("omitted disk symbol" in i for i in r_miss.issues))
+
+            r_hier = audit_bundle(arch_text.replace("service.py:SpecialRecord(", "service.py:FakeClass("), pkg)
+            self.assertFalse(r_hier.ok)
+            self.assertTrue(any("Class Hierarchy symbol not found" in i for i in r_hier.issues))
+
+            r_mid = audit_bundle(arch_text + "\n# Midpoint\n", pkg)
+            self.assertFalse(r_mid.ok)
+            self.assertTrue(any("Unexpected redundant section '# Midpoint'" in i for i in r_mid.issues))
+
+            # Full mode consolidates repeated pre-flags and swallowed exceptions + passes auditor
+            out_full = Path(tmp) / "full.py"
+            buf_f = io.StringIO()
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "distillrepo",
+                        str(pkg),
+                        "--no-git",
+                        "--no-jedi",
+                        "--no-radon",
+                        "--no-vulture",
+                        "--no-ruff",
+                        "--no-typecheck",
+                        "--output",
+                        str(out_full),
+                    ],
+                ),
+                redirect_stdout(buf_f),
+            ):
+                rc_f = cli.main()
+            self.assertEqual(rc_f, 0)
+            self.assertIn("Audit: OK", buf_f.getvalue())
+            if "Analysis overhead:" in buf_f.getvalue():
+                self.assertNotIn("of original size)", buf_f.getvalue())
+            full_text = out_full.read_text(encoding="utf-8")
+            self.assertIn("(2x: L8, L9): blocking call 'time.sleep' inside async def", full_text)
+            self.assertIn("(2x: L12, L16): except ValueError swallowed", full_text)
+
+            # Consolidated pre-flag out-of-range line is caught by auditor
+            r_bad_pf = audit_bundle(full_text.replace("(2x: L8, L9)", "(2x: L8, L999)"), pkg)
+            self.assertFalse(r_bad_pf.ok)
+            self.assertTrue(any("Pre-flag line out of range" in i for i in r_bad_pf.issues))
+
     def test_cli_verifies_by_default_and_supports_no_verify(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pkg = Path(tmp) / "pkg"

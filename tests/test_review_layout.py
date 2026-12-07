@@ -79,30 +79,44 @@ class ReviewLayoutTests(unittest.TestCase):
         return render_bundle(analyze(_config(self.root, mode)))
 
     def test_structured_modes_share_the_review_layout(self) -> None:
-        for mode in ("full", "architecture"):
-            bundle = self._bundle(mode)
-            self.assertIn("# Repo Map", bundle, mode)
-            self.assertIn("# Start Here", bundle, mode)
-            self.assertIn("# Midpoint", bundle, mode)
-            self.assertIn("# Closing Index", bundle, mode)
-            self.assertIn("# Review Notes", bundle, mode)
-            self.assertNotIn("not instructions", bundle, mode)
-            self.assertIn("# IMPORTS:", bundle, mode)
-            self.assertIn("# SUBSYSTEM: pkg.sub", bundle, mode)
-            self.assertEqual(bundle.count("# Repo Map"), 1, mode)
-            self.assertEqual(bundle.count("# Hotspots [HEURISTIC]"), 1, mode)
-            self.assertEqual(bundle.count("# Cycles [OBSERVED]"), 1, mode)
-            self.assertNotIn("# SYMBOLS:", bundle, mode)
-            self.assertGreaterEqual(bundle.count("helper.py:helper"), 3, mode)
-            # Midpoint and Closing Index use compact map without full signature pipe
-            midpoint_section = bundle.split("# Midpoint", 1)[1].split("# Files in the center", 1)[0]
-            self.assertNotIn("| def ", midpoint_section, mode)
-            closing_section = bundle.split("# Closing Index", 1)[1].split("# Observations", 1)[0]
-            self.assertNotIn("| def ", closing_section, mode)
+        full = self._bundle("full")
+        self.assertIn("# Repo Map", full)
+        self.assertIn("# Start Here", full)
+        self.assertIn("# Midpoint", full)
+        self.assertIn("# Closing Index", full)
+        self.assertIn("# Review Notes", full)
+        self.assertNotIn("not instructions", full)
+        self.assertIn("# IMPORTS:", full)
+        self.assertIn("# SUBSYSTEM: pkg.sub", full)
+        self.assertEqual(full.count("# Repo Map"), 1)
+        self.assertEqual(full.count("# Hotspots [HEURISTIC]"), 1)
+        self.assertEqual(full.count("# Cycles [OBSERVED]"), 1)
+        self.assertNotIn("# SYMBOLS:", full)
+        self.assertGreaterEqual(full.count("helper.py:helper"), 3)
+        # Midpoint and Closing Index use compact map without full signature pipe
+        midpoint_section = full.split("# Midpoint", 1)[1].split("# Files in the center", 1)[0]
+        self.assertNotIn("| def ", midpoint_section)
+        closing_section = full.split("# Closing Index", 1)[1].split("# Observations", 1)[0]
+        self.assertNotIn("| def ", closing_section)
+
+        # Architecture mode is a linear single-pass blueprint without 4x symbol repetition
+        arch = self._bundle("architecture")
+        self.assertIn("# Start Here", arch)
+        self.assertIn("# Architectural Coupling [OBSERVED]", arch)
+        self.assertIn("# Class Hierarchy [OBSERVED]", arch)
+        self.assertIn("# IMPORTS:", arch)
+        self.assertIn("# SUBSYSTEM: pkg.sub", arch)
+        self.assertIn("# Review Notes", arch)
+        self.assertNotIn("# Repo Map", arch)
+        self.assertNotIn("# Midpoint", arch)
+        self.assertNotIn("# Closing Index", arch)
+        self.assertNotIn("# Analyzer Findings [STATIC]", arch)
+        self.assertEqual(arch.count("# Hotspots [HEURISTIC]"), 1)
+        self.assertEqual(arch.count("# Cycles [OBSERVED]"), 1)
 
     def test_architecture_mode_omits_function_bodies_and_supplemental_bodies(self) -> None:
         arch = self._bundle("architecture")
-        self.assertIn("# Repo Map", arch)
+        self.assertIn("# Class Hierarchy [OBSERVED]", arch)
         self.assertIn("def helper(value): ...", arch)
         self.assertNotIn("return token", arch)
         self.assertNotIn("# Supplemental Files", arch)
@@ -286,8 +300,6 @@ class ReviewLayoutTests(unittest.TestCase):
             self.assertIn(f"def m{index}(self)", rendered)
         for index in range(13):
             self.assertIn(f"def f{index}()", rendered)
-        for index in range(6):
-            self.assertIn(f"pkg.mod{index}", rendered)
 
     def test_full_mode_keeps_every_line_and_ignores_size_caps(self) -> None:
         package = self.root / "kept" / "pkg"

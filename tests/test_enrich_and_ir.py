@@ -123,7 +123,8 @@ class EnrichTests(unittest.TestCase):
             self.assertEqual(warnings, [])
             called_cmd = mock_run.call_args[0][0]
             self.assertIn("--ignore", called_cmd)
-            self.assertIn("B006,B023", called_cmd)
+            self.assertIn("B006,B023,S101", called_cmd)
+            self.assertNotIn("TRY003", " ".join(called_cmd))
             self.assertEqual(len(res.files["pkg.service"].findings), 1)
             finding = res.files["pkg.service"].findings[0]
             self.assertEqual((finding.analyzer, finding.rule, finding.symbol), ("ruff", "F841", "_never_called_helper"))

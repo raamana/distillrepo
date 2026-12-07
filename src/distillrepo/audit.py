@@ -17,7 +17,11 @@ _SECRET_SUFFIXES = frozenset({".key", ".p12", ".pem", ".pfx"})
 _SAFE_ENV_SUFFIXES = (".example", ".sample", ".template")
 
 _MAP_ENTRY_RE = re.compile(r"^- (?P<path>.+?):(?P<symbol>[^\s]+)(?:\s|$)")
-_PREFLAG_ENTRY_RE = re.compile(r"^- (?P<path>.+?):(?P<symbol>[^\s]+) L(?P<line>\d+): (?P<msg>.+)$")
+_PREFLAG_ENTRY_RE = re.compile(r"^- (?P<path>.+?):(?P<symbol>[^\s]+) (?P<lines>L\d+|\(\d+x: [^)]+\)): (?P<msg>.+)$")
+_LINE_NUM_RE = re.compile(r"L(\d+)")
+_HIERARCHY_ENTRY_RE = re.compile(r"^- (?P<path>.+?):(?P<cls>[^\s(]+)\(")
+_ARCH_CLASS_RE = re.compile(r"^class (?P<name>[^\s(:]+)\(")
+_ARCH_DEF_RE = re.compile(r"^\s*(?:async\s+)?def (?P<name>[^\s(:]+)\(")
 _DISTILL_INLINE_RE = re.compile(r"^\s*# \[distill\] ")
 _BLOCK_BOUNDARY_PREFIXES = (
     "# FILE: ",
@@ -26,6 +30,7 @@ _BLOCK_BOUNDARY_PREFIXES = (
     "# Supplemental Files",
     "# Skipped Supplemental Files",
     "# Closing Index",
+    "# Observations [HEURISTIC]",
 )
 
 
@@ -56,29 +61,39 @@ def audit_bundle(
 
     mode = _extract_bundle_mode(lines)
     compact = _is_compact_bundle(lines)
-    _check_section_uniqueness(lines, issues)
+    _check_section_uniqueness(lines, mode, issues)
 
     file_blocks = _parse_python_file_blocks(lines)
-    _check_midpoint_placement(lines, len(file_blocks), issues)
-
-    # Verify map consistency across # Repo Map, # Midpoint, and # Closing Index
-    repo_map = _extract_map_section(lines, "# Repo Map")
-    closing_map = _extract_map_section(lines, "# Closing Index")
-    if repo_map != closing_map:
-        issues.append(
-            f"# Repo Map ({len(repo_map)} entries) and # Closing Index ({len(closing_map)} entries) disagree."
-        )
-    if len(file_blocks) >= 2:
-        midpoint_map = _extract_map_section(lines, "# Midpoint")
-        if repo_map != midpoint_map:
-            issues.append(
-                f"# Repo Map ({len(repo_map)} entries) and # Midpoint ({len(midpoint_map)} entries) disagree."
-            )
-
     ast_cache: dict[str, set[str]] = {}
-    symbols_checked = _verify_map_against_disk(repo_map, resolved_root, ast_cache, issues)
-    reported_syntax_errors = _verify_pre_flags(lines, resolved_root, issues)
-    _verify_file_blocks(file_blocks, resolved_root, reported_syntax_errors, issues, compact=compact)
+    symbols_checked = 0
+
+    if mode == "architecture":
+        symbols_checked += _verify_class_hierarchy(lines, resolved_root, ast_cache, issues)
+        reported_syntax_errors = _verify_pre_flags(lines, resolved_root, issues, header="# Parse Errors [STATIC]")
+        symbols_checked += _verify_file_blocks(
+            file_blocks, resolved_root, reported_syntax_errors, issues, compact=False, ast_cache=ast_cache
+        )
+    else:
+        _check_midpoint_placement(lines, len(file_blocks), issues)
+        # Verify map consistency across # Repo Map, # Midpoint, and # Closing Index
+        repo_map = _extract_map_section(lines, "# Repo Map")
+        closing_map = _extract_map_section(lines, "# Closing Index")
+        if repo_map != closing_map:
+            issues.append(
+                f"# Repo Map ({len(repo_map)} entries) and # Closing Index ({len(closing_map)} entries) disagree."
+            )
+        if len(file_blocks) >= 2:
+            midpoint_map = _extract_map_section(lines, "# Midpoint")
+            if repo_map != midpoint_map:
+                issues.append(
+                    f"# Repo Map ({len(repo_map)} entries) and # Midpoint ({len(midpoint_map)} entries) disagree."
+                )
+        symbols_checked = _verify_map_against_disk(repo_map, resolved_root, ast_cache, issues)
+        reported_syntax_errors = _verify_pre_flags(lines, resolved_root, issues)
+        _verify_file_blocks(
+            file_blocks, resolved_root, reported_syntax_errors, issues, compact=compact, ast_cache=ast_cache
+        )
+
     _verify_import_symmetry(file_blocks, issues)
 
     return AuditReport(
@@ -104,8 +119,16 @@ def _is_compact_bundle(lines: list[str]) -> bool:
     return False
 
 
-def _check_section_uniqueness(lines: list[str], issues: list[str]) -> None:
-    for header in ("# Repo Map", "# Hotspots [HEURISTIC]", "# Cycles [OBSERVED]", "# Closing Index", "# Review Notes"):
+def _check_section_uniqueness(lines: list[str], mode: str, issues: list[str]) -> None:
+    if mode == "architecture":
+        required = ("# Hotspots [HEURISTIC]", "# Cycles [OBSERVED]", "# Review Notes")
+        forbidden = ("# Repo Map", "# Midpoint", "# Closing Index")
+        for header in forbidden:
+            if any(line == header for line in lines):
+                issues.append(f"Unexpected redundant section '{header}' in architecture mode.")
+    else:
+        required = ("# Repo Map", "# Hotspots [HEURISTIC]", "# Cycles [OBSERVED]", "# Closing Index", "# Review Notes")
+    for header in required:
         count = sum(1 for line in lines if line == header)
         if count != 1:
             issues.append(f"Expected exactly 1 '{header}' section, found {count}.")
@@ -234,7 +257,12 @@ def _parse_python_file_blocks(lines: list[str]) -> list[_ParsedFileBlock]:
         (
             idx
             for idx in range(start_idx, len(lines))
-            if lines[idx] in {"# Supplemental Files", "# Skipped Supplemental Files", "# Closing Index"}
+            if lines[idx] in {
+                "# Supplemental Files",
+                "# Skipped Supplemental Files",
+                "# Closing Index",
+                "# Observations [HEURISTIC]",
+            }
         ),
         len(lines),
     )
@@ -277,11 +305,51 @@ def _parse_python_file_blocks(lines: list[str]) -> list[_ParsedFileBlock]:
     return blocks
 
 
-def _verify_pre_flags(lines: list[str], repo_root: Path, issues: list[str]) -> set[str]:
-    """Verify that every pre-flag references a real file and valid line number on disk."""
+def _verify_class_hierarchy(
+    lines: list[str],
+    repo_root: Path,
+    ast_cache: dict[str, set[str]],
+    issues: list[str],
+) -> int:
+    try:
+        start = lines.index("# Class Hierarchy [OBSERVED]") + 1
+    except ValueError:
+        return 0
+    checked = 0
+    for line in lines[start:]:
+        if line.startswith("# ") or not line.strip():
+            break
+        match = _HIERARCHY_ENTRY_RE.match(line)
+        if not match:
+            continue
+        checked += 1
+        rel_path = match.group("path")
+        cls_name = match.group("cls")
+        disk_symbols = ast_cache.get(rel_path)
+        if disk_symbols is None:
+            file_path = (repo_root / rel_path).resolve()
+            if not _is_safe_path(file_path, repo_root):
+                issues.append(f"Class Hierarchy path outside root or missing: {rel_path}")
+                ast_cache[rel_path] = set()
+                continue
+            disk_symbols = _extract_disk_symbols(file_path)
+            ast_cache[rel_path] = disk_symbols
+        if cls_name not in disk_symbols:
+            issues.append(f"Class Hierarchy symbol not found on disk: {rel_path}:{cls_name}")
+    return checked
+
+
+def _verify_pre_flags(
+    lines: list[str],
+    repo_root: Path,
+    issues: list[str],
+    *,
+    header: str = "# Static Pre-Flags [STATIC]",
+) -> set[str]:
+    """Verify that every pre-flag references a real file and valid line number(s) on disk."""
     reported_syntax_errors: set[str] = set()
     try:
-        start = lines.index("# Static Pre-Flags [STATIC]") + 1
+        start = lines.index(header) + 1
     except ValueError:
         return reported_syntax_errors
     line_counts: dict[str, int] = {}
@@ -294,7 +362,7 @@ def _verify_pre_flags(lines: list[str], repo_root: Path, issues: list[str]) -> s
         if not match:
             continue
         rel_path = match.group("path")
-        lineno = int(match.group("line"))
+        line_nums = [int(n) for n in _LINE_NUM_RE.findall(match.group("lines"))]
         msg = match.group("msg")
         if msg.startswith("SyntaxError:"):
             reported_syntax_errors.add(rel_path)
@@ -307,8 +375,10 @@ def _verify_pre_flags(lines: list[str], repo_root: Path, issues: list[str]) -> s
                 continue
             count = len(_read_disk_text(file_path).splitlines())
             line_counts[rel_path] = count
-        if count >= 0 and not (1 <= lineno <= max(1, count)):
-            issues.append(f"Pre-flag line out of range for {rel_path}: L{lineno} (file has {count} lines)")
+        if count >= 0:
+            for lineno in line_nums:
+                if not (1 <= lineno <= max(1, count)):
+                    issues.append(f"Pre-flag line out of range for {rel_path}: L{lineno} (file has {count} lines)")
     return reported_syntax_errors
 
 
@@ -329,7 +399,9 @@ def _verify_file_blocks(
     issues: list[str],
     *,
     compact: bool = False,
-) -> None:
+    ast_cache: dict[str, set[str]] | None = None,
+) -> int:
+    symbols_verified = 0
     for block in blocks:
         if not block.module_path:
             issues.append(f"Missing # MODULE header for {block.relative_path}")
@@ -352,6 +424,8 @@ def _verify_file_blocks(
             if block.relative_path not in reported_syntax_errors:
                 issues.append(f"SyntaxError in {block.relative_path} was not surfaced in # Static Pre-Flags.")
         if block.mode != "full":
+            if disk_tree is not None and block.mode in {"summary", "signature"}:
+                symbols_verified += _verify_architecture_block(block, disk_path, ast_cache, issues)
             continue
         actual = [line for line in block.body_lines if not _DISTILL_INLINE_RE.match(line)]
         if compact and disk_tree is not None:
@@ -367,6 +441,40 @@ def _verify_file_blocks(
                 f"Source mismatch in full mode for {block.relative_path}: "
                 f"{len(actual)} lines in bundle vs {len(expected)} lines on disk."
             )
+    return symbols_verified
+
+
+def _verify_architecture_block(
+    block: _ParsedFileBlock,
+    disk_path: Path,
+    ast_cache: dict[str, set[str]] | None,
+    issues: list[str],
+) -> int:
+    disk_symbols = ast_cache.get(block.relative_path) if ast_cache is not None else None
+    if disk_symbols is None:
+        disk_symbols = _extract_disk_symbols(disk_path)
+        if ast_cache is not None:
+            ast_cache[block.relative_path] = disk_symbols
+    bundle_symbols: set[str] = set()
+    for line in block.body_lines:
+        cls_match = _ARCH_CLASS_RE.match(line)
+        if cls_match:
+            bundle_symbols.add(cls_match.group("name"))
+            continue
+        def_match = _ARCH_DEF_RE.match(line)
+        if def_match:
+            bundle_symbols.add(def_match.group("name"))
+    extra = sorted(bundle_symbols - disk_symbols)
+    missing = sorted(disk_symbols - bundle_symbols)
+    if extra:
+        issues.append(
+            f"Architecture block lists symbol(s) not on disk for {block.relative_path}: {', '.join(extra[:5])}"
+        )
+    if missing:
+        issues.append(
+            f"Architecture block omitted disk symbol(s) for {block.relative_path}: {', '.join(missing[:5])}"
+        )
+    return len(bundle_symbols)
 
 
 def _verify_ast_equivalence(

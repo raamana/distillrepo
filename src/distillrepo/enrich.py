@@ -105,9 +105,9 @@ def _match_symbol(file_info: FileInfo, name: str, lineno: int) -> tuple[str | No
     return None, None
 
 
-_RUFF_SELECT = "F,B,PLE,S,BLE,TRY002,TRY003,TRY201,TRY300,TRY301,TRY400,TRY401,ASYNC"
-# Skip rules already surfaced deterministically in # Static Pre-Flags [OBSERVED]
-_RUFF_IGNORE = "B006,B023"
+_RUFF_SELECT = "F,B,PLE,S,BLE,ASYNC"
+# Skip rules already surfaced deterministically in # Static Pre-Flags or noisy style/assert rules
+_RUFF_IGNORE = "B006,B023,S101"
 _SUBPROCESS_TIMEOUT_SECONDS = 60
 _TOOL_BATCH_SIZE = 200
 
