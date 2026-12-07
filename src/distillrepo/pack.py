@@ -6,11 +6,6 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
 
-try:
-    import tomllib
-except ImportError:  # pragma: no cover
-    import tomli as tomllib  # type: ignore[no-redef]
-
 from .analysis import estimate_tokens, normalize_source_whitespace
 from .discovery import (
     compile_exclude_regexes,
@@ -24,47 +19,21 @@ from .models import Config, SupplementalFile
 
 MAX_TEXT_FILE_BYTES = 1_000_000
 _BINARY_SNIFF_BYTES = 8192
-CODE_OR_CONFIG_SUFFIXES = {
-    ".bash",
-    ".cfg",
-    ".conf",
-    ".css",
-    ".csv",
-    ".html",
-    ".ini",
-    ".jinja",
-    ".jinja2",
-    ".j2",
-    ".js",
-    ".json",
-    ".jsx",
-    ".mako",
-    ".py",
-    ".pyi",
-    ".rst",
-    ".sh",
-    ".sql",
-    ".toml",
-    ".ts",
-    ".tsx",
-    ".xml",
-    ".yaml",
-    ".yml",
-    ".zsh",
-}
-CODE_OR_CONFIG_FILENAMES = {
-    ".dockerignore",
-    ".env.example",
-    ".env.sample",
-    ".env.template",
-    ".gitignore",
-    "Dockerfile",
-    "Makefile",
-    "Procfile",
-}
 SECRET_SUFFIXES = {".key", ".p12", ".pem", ".pfx"}
 SECRET_FILENAMES = {".env", "id_dsa", "id_ecdsa", "id_ed25519", "id_rsa"}
 SAFE_ENV_SUFFIXES = (".example", ".sample", ".template")
+BULK_NON_CODE_SUFFIXES = {".ipynb", ".lock", ".map", ".svg"}
+BULK_NON_CODE_FILENAMES = {
+    "cargo.lock",
+    "composer.lock",
+    "gemfile.lock",
+    "package-lock.json",
+    "pipfile.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "uv.lock",
+    "yarn.lock",
+}
 SKIP_SUFFIXES = {
     ".a",
     ".class",
@@ -97,6 +66,7 @@ class SelectedFiles:
 
 def discover_selected_files(config: Config) -> SelectedFiles:
     root = config.package_root.resolve()
+    explicit_test_prefixes: list[Path] = []
     if config.include_git_tracked:
         paths, selection_root = _git_tracked_paths(root)
         selection = "git tracked files"
@@ -104,8 +74,15 @@ def discover_selected_files(config: Config) -> SelectedFiles:
         selection_root = root
         paths = _selected_paths(root, config.include_paths)
         selection = "selected paths"
+        for item in config.include_paths:
+            candidate = (item if item.is_absolute() else root / item).resolve()
+            try:
+                rel_item = candidate.relative_to(selection_root)
+            except ValueError:
+                continue
+            if looks_like_test(rel_item):
+                explicit_test_prefixes.append(rel_item)
 
-    declared_resources = _declared_resource_patterns(selection_root)
     regexes = compile_exclude_regexes(config.exclude_regexes)
     python_paths: list[Path] = []
     supplemental_files: list[SupplementalFile] = []
@@ -113,6 +90,7 @@ def discover_selected_files(config: Config) -> SelectedFiles:
     seen: set[Path] = set()
     excluded_tests = 0
     excluded_by_path = 0
+    excluded_bulk = 0
     excluded_prefixes = exclude_path_prefixes(selection_root, config.exclude_paths)
     for path in sorted(paths):
         if path.is_symlink():
@@ -142,10 +120,17 @@ def discover_selected_files(config: Config) -> SelectedFiles:
         if looks_like_generated_bundle(Path(rel)):
             skipped.append(f"{rel}: generated distillrepo bundle")
             continue
-        if config.include_git_tracked and not config.include_tests and looks_like_test(Path(rel)):
+        if (
+            not config.include_tests
+            and looks_like_test(Path(rel))
+            and not matches_excluded_path(rel, explicit_test_prefixes)
+        ):
             excluded_tests += 1
             continue
-        skip_reason = _skip_reason(resolved, rel, config, declared_resources, regexes)
+        if _looks_like_bulk_non_code(resolved):
+            excluded_bulk += 1
+            continue
+        skip_reason = _skip_reason(resolved, rel, config, regexes)
         if skip_reason:
             skipped.append(f"{rel}: {skip_reason}")
             continue
@@ -162,6 +147,8 @@ def discover_selected_files(config: Config) -> SelectedFiles:
         skipped.append(f"{excluded_tests} test files excluded; pass --include-tests to bundle them")
     if excluded_by_path:
         skipped.append(f"{excluded_by_path} files excluded by --exclude-paths")
+    if excluded_bulk:
+        skipped.append(f"{excluded_bulk} non-code bulk files excluded (notebooks, lockfiles, SVGs, minified assets)")
 
     return SelectedFiles(
         root=selection_root,
@@ -217,7 +204,6 @@ def _skip_reason(
     path: Path,
     relative_path: str,
     config: Config,
-    declared_resources: set[str],
     regexes: list[re.Pattern[str]],
 ) -> str | None:
     parts = set(Path(relative_path).parts)
@@ -237,12 +223,6 @@ def _skip_reason(
         return "compiled, binary, or cache suffix"
     if path.stat().st_size > MAX_TEXT_FILE_BYTES:
         return f"larger than {MAX_TEXT_FILE_BYTES} bytes"
-    if config.include_git_tracked:
-        return None
-    if _is_declared_resource(relative_path, declared_resources):
-        return None
-    if not _looks_like_code_or_config(path):
-        return "non-code file not declared in pyproject"
     return None
 
 
@@ -255,86 +235,13 @@ def _looks_like_secret_file(path: Path) -> bool:
     return path.suffix.lower() in SECRET_SUFFIXES
 
 
-def _looks_like_code_or_config(path: Path) -> bool:
-    if path.name in CODE_OR_CONFIG_FILENAMES:
+def _looks_like_bulk_non_code(path: Path) -> bool:
+    lower_name = path.name.lower()
+    if lower_name in BULK_NON_CODE_FILENAMES:
         return True
-    return path.suffix.lower() in CODE_OR_CONFIG_SUFFIXES
-
-
-def _declared_resource_patterns(root: Path) -> set[str]:
-    pyproject_path = root / "pyproject.toml"
-    if not pyproject_path.is_file():
-        return set()
-    try:
-        pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    except tomllib.TOMLDecodeError:
-        return set()
-
-    patterns: set[str] = set()
-    project = pyproject.get("project", {})
-    if isinstance(project, dict):
-        readme = project.get("readme")
-        if isinstance(readme, str):
-            patterns.add(readme)
-        elif isinstance(readme, dict) and isinstance(readme.get("file"), str):
-            patterns.add(readme["file"])
-
-        license_value = project.get("license")
-        if isinstance(license_value, dict) and isinstance(license_value.get("file"), str):
-            patterns.add(license_value["file"])
-
-        license_files = project.get("license-files")
-        if isinstance(license_files, list):
-            patterns.update(item for item in license_files if isinstance(item, str))
-
-    tool = pyproject.get("tool", {})
-    if isinstance(tool, dict):
-        hatch = tool.get("hatch", {})
-        if isinstance(hatch, dict):
-            build = hatch.get("build", {})
-            if isinstance(build, dict):
-                _collect_build_patterns(build, patterns)
-                targets = build.get("targets", {})
-                if isinstance(targets, dict):
-                    for target in targets.values():
-                        if isinstance(target, dict):
-                            _collect_build_patterns(target, patterns)
-
-        setuptools = tool.get("setuptools", {})
-        if isinstance(setuptools, dict):
-            package_data = setuptools.get("package-data", {})
-            if isinstance(package_data, dict):
-                for values in package_data.values():
-                    if isinstance(values, list):
-                        patterns.update(item for item in values if isinstance(item, str))
-
-    return {pattern.replace("\\", "/") for pattern in patterns}
-
-
-def _collect_build_patterns(table: dict, patterns: set[str]) -> None:
-    for key in ("include", "artifacts"):
-        values = table.get(key)
-        if isinstance(values, list):
-            patterns.update(item for item in values if isinstance(item, str))
-    force_include = table.get("force-include")
-    if isinstance(force_include, dict):
-        for source, target in force_include.items():
-            if isinstance(source, str):
-                patterns.add(source)
-            if isinstance(target, str):
-                patterns.add(target)
-
-
-def _is_declared_resource(relative_path: str, declared_resources: set[str]) -> bool:
-    for pattern in declared_resources:
-        normalized = pattern.rstrip("/")
-        if not normalized:
-            continue
-        if relative_path == normalized or fnmatch(relative_path, normalized):
-            return True
-        if "/" not in normalized and fnmatch(Path(relative_path).name, normalized):
-            return True
-    return False
+    if lower_name.endswith((".min.js", ".min.css")):
+        return True
+    return path.suffix.lower() in BULK_NON_CODE_SUFFIXES
 
 
 def _read_text_file(path: Path, relative_path: str) -> SupplementalFile | None:
