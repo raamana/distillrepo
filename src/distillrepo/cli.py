@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import subprocess
 import sys
 import warnings
 from pathlib import Path
@@ -23,6 +24,7 @@ except ImportError:  # pragma: no cover
 
 from . import __version__
 from .api import write_outputs
+from .audit import audit_bundle
 from .discovery import exclude_path_prefixes
 from .models import AnalysisResult, Config
 
@@ -31,16 +33,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="distillrepo",
         description=(
-            "Distill a repository into a compact LLM review bundle and a "
-            "structured .distillrepo Intermediate Representation (IR). "
+            "Distill a Python repository into a deterministic, static-analysis-enriched, "
+            "disk-verified review bundle for long-context LLMs. "
             "When package_root is omitted, the current directory is used."
         ),
         epilog=(
-            "Trust directly extracted facts more than heuristic judgments. "
-            "Hotspots, root coverage, not-reached conclusions, unused-code "
-            "candidates, and compression choices are guidance. "
-            "Use --entry-point-module, --entry-point-function, exclusions, and "
-            "--review-mode to override defaults when needed."
+            "Directly extracted facts (spans, imports, cycles, boundaries, pre-flags) are "
+            "deterministic; hotspots, reachability, and unused candidates are heuristic guidance. "
+            "Use --review-mode architecture for a structure-only map, or --exclude-paths / "
+            "--include-path to scope large repositories."
         ),
     )
     parser.add_argument("package_root", nargs="?", type=Path, help="Path to the package root to analyze.")
@@ -55,33 +56,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=Path, help="Write the single-file LLM bundle to this path.")
     parser.add_argument("--stdout", action="store_true", help="Also print the generated LLM bundle to stdout.")
     parser.add_argument(
-        "--no-ir",
-        action="store_true",
-        help="Skip writing the `.distillrepo/` intermediate representation directory.",
-    )
-    parser.add_argument(
         "--review-mode",
-        default=None,
-        choices=["review", "architecture", "hotspots", "entrypath", "budgeted", "concat", "plain_concat", "full"],
+        default="full",
+        choices=["full", "architecture"],
         help=(
-            "LLM bundle strategy. "
-            "Defaults to full for --git/--include-path and no-argument runs, otherwise review. "
-            "review=recommended balanced mix of analysis, selected full source, summaries, and signatures; "
-            "architecture=compact structure-first map with lighter source detail; "
-            "hotspots=prioritize complex or risky areas; "
-            "entrypath=prioritize code closest to inferred roots; "
-            "budgeted=more aggressive compression with less source retention; "
-            "concat=cleaned source concat with lightweight static-analysis headers; "
-            "plain_concat=cleaned source concat only, no added headers; "
-            "full=every file body, untruncated, plus the review layout. "
-            "Ignores --max-tokens, --max-chars, --max-lines, --max-files, and --call-graph-depth."
+            "Bundle mode (default: full). "
+            "full=every source line verbatim plus static-analysis maps, pre-flags, boundaries, and lost-in-the-middle anchors; "
+            "architecture=structure-only map (signatures, docstrings, graphs, boundaries, and pre-flags; zero function bodies)."
         ),
     )
     parser.add_argument(
         "--call-graph-depth",
         type=int,
         default=4,
-        help="Maximum call graph depth. Ignored in full mode.",
+        help="Maximum call graph depth in architecture mode. Ignored in full mode.",
     )
     parser.add_argument(
         "--complexity-threshold",
@@ -89,22 +77,27 @@ def build_parser() -> argparse.ArgumentParser:
         default=10,
         help="Threshold used by the hotspot heuristic; lower values surface more candidates.",
     )
-    parser.add_argument("--max-tokens", type=int, help="Cap estimated tokens for LLM bundle source material. Ignored in full mode.")
-    parser.add_argument("--max-chars", type=int, help="Cap characters for LLM bundle source material. Ignored in full mode.")
-    parser.add_argument("--max-lines", type=int, help="Cap lines for LLM bundle source material. Ignored in full mode.")
-    parser.add_argument("--max-files", type=int, help="Cap included files in the LLM bundle source material. Ignored in full mode.")
+    parser.add_argument("--max-tokens", type=int, help="Cap estimated tokens in architecture mode. Ignored in full mode.")
+    parser.add_argument("--max-chars", type=int, help="Cap characters in architecture mode. Ignored in full mode.")
+    parser.add_argument("--max-lines", type=int, help="Cap lines in architecture mode. Ignored in full mode.")
+    parser.add_argument("--max-files", type=int, help="Cap included files in architecture mode. Ignored in full mode.")
     parser.add_argument("--exclude-dir", action="append", default=[], help="Directory name to exclude.")
     parser.add_argument("--exclude-glob", action="append", default=[], help="Glob pattern to exclude.")
     parser.add_argument("--exclude-regex", action="append", default=[], help="Regex pattern to exclude.")
     parser.add_argument(
         "--include-tests",
         action="store_true",
-        help="Include tests. Directory discovery and --git skip them unless this is set.",
+        help="Include tests. Skipped by default across all discovery modes unless explicitly named in --include-path.",
     )
     parser.add_argument(
         "--git",
         action="store_true",
-        help="Use Git-tracked files under the selected root as the input set before static analysis. Tests are skipped unless --include-tests is set.",
+        help="Require Git-tracked files as the input set (default automatically when inside a Git repository with tracked files).",
+    )
+    parser.add_argument(
+        "--no-git",
+        action="store_true",
+        help="Disable automatic Git-tracked discovery and analyze only Python package files.",
     )
     parser.add_argument(
         "--include-path",
@@ -138,19 +131,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable Vulture-based unused-code candidate detection.",
     )
     parser.add_argument(
-        "--ruff",
+        "--no-ruff",
         action="store_true",
-        help="Add Ruff findings (F, B, S, BLE, selected TRY, ASYNC) to every review bundle except plain_concat.",
+        help="Disable automatic Ruff linting (runs by default when `ruff` is installed).",
     )
     parser.add_argument(
-        "--pyright",
+        "--no-typecheck",
+        "--no-pyright",
+        dest="no_typecheck",
         action="store_true",
-        help="Add basedpyright or pyright diagnostics. Reference counts stay name-based.",
+        help="Disable automatic type checking (runs ty, pyrefly, basedpyright, or pyright when installed).",
     )
     parser.add_argument(
         "--exclude-unreachable",
         action="store_true",
-        help="Force exclusion of modules not reached from the inferred root set, including in full and concat-style modes.",
+        help="Exclude modules not statically reached from the inferred root set.",
+    )
+    parser.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="Skip independent disk-truth auditing of the generated bundle (enabled by default).",
     )
     parser.add_argument(
         "--version",
@@ -162,22 +162,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     warnings.filterwarnings("ignore", message=r"Tried to save a file to .*", module=r"parso\.cache")
+    warnings.filterwarnings("ignore", category=SyntaxWarning)
     parser = build_parser()
     no_arg_invocation = len(sys.argv) == 1
     args = parser.parse_args()
-    if args.review_mode is None:
-        args.review_mode = "full" if no_arg_invocation or args.git or args.include_path else "review"
     if args.git and args.include_path:
         parser.error("Choose either --git or --include-path.")
+    if args.git and args.no_git:
+        parser.error("Choose either --git or --no-git.")
     if (args.git or args.include_path) and args.entry_point_function and not args.entry_point_module:
         parser.error("--entry-point-function requires --entry-point-module with file selection.")
 
     if args.package_root is None:
         args.package_root = Path(".")
-
-    if no_arg_invocation:
-        args.review_mode = "full"
-        args.no_ir = True
 
     try:
         project_input = args.package_root.resolve()
@@ -189,7 +186,15 @@ def main() -> int:
         raw_project_name = pyproject.get("project", {}).get("name") or project_input.name
         normalized_project_name = str(raw_project_name).replace("-", "_")
         script_target = _infer_script_target(pyproject, normalized_project_name)
-        pack_mode = args.git or args.include_path
+        auto_git = (
+            not args.git
+            and not args.no_git
+            and not args.include_path
+            and not args.entry_point_module
+            and _has_git_tracked_files(project_input)
+        )
+        use_git = args.git or auto_git
+        pack_mode = use_git or bool(args.include_path)
         default_excludes = Config.__dataclass_fields__["exclude_dirs"].default_factory()
 
         package_root = _infer_package_root(project_input, project_root, pyproject, script_target, default_excludes)
@@ -223,10 +228,11 @@ def main() -> int:
             analysis_root, list(args.exclude_paths), fallback_root=project_input
         )
 
+        output_ext = "txt" if pack_mode else "py"
         if args.output:
             output_path = args.output.resolve()
         elif no_arg_invocation:
-            output_path = invocation_cwd / f"distilled.{package_name}.{_date_label()}.py"
+            output_path = invocation_cwd / f"distilled.{package_name}.{_date_label()}.{output_ext}"
         else:
             output_path = None
 
@@ -237,7 +243,6 @@ def main() -> int:
             entry_point_function=entry_point_function,
             module_root=package_root,
             output_path=output_path,
-            write_ir=not args.no_ir,
             review_mode=args.review_mode,
             call_graph_depth=args.call_graph_depth,
             complexity_hotspot_threshold=args.complexity_threshold,
@@ -248,20 +253,18 @@ def main() -> int:
             exclude_globs=list(args.exclude_glob),
             exclude_regexes=list(args.exclude_regex),
             include_tests=args.include_tests,
-            include_git_tracked=args.git,
+            include_git_tracked=use_git,
             include_paths=list(args.include_path),
             exclude_paths=resolved_exclude_paths,
             max_tokens=args.max_tokens,
             max_chars=args.max_chars,
             max_lines=args.max_lines,
             max_files=args.max_files,
-            include_unreachable=(
-                False if args.exclude_unreachable else args.review_mode in {"full", "concat", "plain_concat"}
-            ),
-            output_format="txt" if pack_mode else "py",
+            include_unreachable=not args.exclude_unreachable,
+            output_format=output_ext,
             analysis_kind=analysis_kind,
-            use_ruff=args.ruff,
-            use_pyright=args.pyright,
+            use_ruff=not args.no_ruff,
+            use_pyright=not args.no_typecheck,
         )
         outputs = write_outputs(config)
     except ValueError as exc:
@@ -269,12 +272,44 @@ def main() -> int:
 
     bundle_path = outputs["bundle_path"]
     result = outputs["result"]
-    ir_dir = outputs["ir_dir"]
-    _print_summary(result, bundle_path, ir_dir)
+    bundle_text = bundle_path.read_text(encoding="utf-8")
+    _print_summary(result, bundle_path)
+    if not args.no_verify:
+        report = audit_bundle(bundle_text, config.package_root)
+        if not report.ok:
+            details = "\n".join(f"  - {issue}" for issue in report.issues)
+            parser.exit(1, f"distillrepo: audit failed ({len(report.issues)} issue(s)):\n{details}\n")
+        print(f"Audit: OK ({report.files_checked} files, {report.symbols_checked} symbols verified against disk)")
     if args.stdout:
         print("")
-        print(bundle_path.read_text(encoding="utf-8"), end="")
+        print(bundle_text, end="")
     return 0
+
+
+def _has_git_tracked_files(path: Path) -> bool:
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if top.returncode != 0:
+            return False
+        git_root = Path(top.stdout.strip()).resolve()
+        rel = path.resolve().relative_to(git_root)
+        pathspec = "." if rel == Path(".") else rel.as_posix()
+        listed = subprocess.run(
+            ["git", "-C", str(git_root), "ls-files", "--", pathspec],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return listed.returncode == 0 and bool(listed.stdout.strip())
+    except (FileNotFoundError, OSError, ValueError, subprocess.TimeoutExpired):
+        return False
 
 
 def _find_project_root(path: Path) -> Path | None:
@@ -314,21 +349,32 @@ def _infer_package_root(
         if (candidate / "__init__.py").is_file():
             return candidate
 
-    candidates: list[Path] = []
+    candidate_names: list[str] = []
     project_name = pyproject.get("project", {}).get("name")
     if isinstance(project_name, str):
-        normalized = project_name.replace("-", "_")
-        candidates.append(search_root / normalized)
-        candidates.append(search_root / "src" / normalized)
-    candidates.append(search_root / project_input.name.replace("-", "_"))
-    candidates.append(search_root / "src" / project_input.name.replace("-", "_"))
+        candidate_names.append(project_name.replace("-", "_"))
+    candidate_names.append(project_input.name.replace("-", "_"))
 
-    for candidate in candidates:
-        if (candidate / "__init__.py").is_file():
-            return candidate
+    for name in candidate_names:
+        for parent in (search_root, search_root / "src"):
+            matched = _resolve_case_matched_dir(parent, name)
+            if matched is not None and (matched / "__init__.py").is_file():
+                return matched
 
+    skipped = (exclude_dirs or set()) | {
+        "test",
+        "tests",
+        "testing",
+        "docs",
+        "doc",
+        "examples",
+        "scripts",
+        "benchmarks",
+    }
     package_children = sorted(
-        child for child in search_root.iterdir() if child.is_dir() and (child / "__init__.py").is_file()
+        child
+        for child in search_root.iterdir()
+        if child.is_dir() and child.name not in skipped and (child / "__init__.py").is_file()
     )
     if len(package_children) == 1:
         return package_children[0]
@@ -336,12 +382,29 @@ def _infer_package_root(
     src_root = search_root / "src"
     if src_root.is_dir():
         src_children = sorted(
-            child for child in src_root.iterdir() if child.is_dir() and (child / "__init__.py").is_file()
+            child
+            for child in src_root.iterdir()
+            if child.is_dir() and child.name not in skipped and (child / "__init__.py").is_file()
         )
         if len(src_children) == 1:
             return src_children[0]
 
     return project_input
+
+
+def _resolve_case_matched_dir(parent: Path, name: str) -> Path | None:
+    if not parent.is_dir():
+        return None
+    lowered = name.lower()
+    ci_match: Path | None = None
+    for child in sorted(parent.iterdir()):
+        if not child.is_dir():
+            continue
+        if child.name == name:
+            return child
+        if ci_match is None and child.name.lower() == lowered:
+            ci_match = child
+    return ci_match
 
 
 def _infer_entry_point_module(
@@ -509,7 +572,7 @@ def _date_label() -> str:
     return datetime.now().strftime("%b%d%Y")
 
 
-def _print_summary(result: AnalysisResult, bundle_path: Path, ir_dir: Path | None) -> None:
+def _print_summary(result: AnalysisResult, bundle_path: Path) -> None:
     original_tokens = result.original_tokens
     bundle_tokens = result.bundle_tokens
     saved_tokens = max(0, original_tokens - bundle_tokens)
@@ -517,18 +580,28 @@ def _print_summary(result: AnalysisResult, bundle_path: Path, ir_dir: Path | Non
     saved_percent = (saved_tokens / original_tokens * 100.0) if original_tokens else 0.0
     retained_percent = (bundle_tokens / original_tokens * 100.0) if original_tokens else 0.0
     compression = (original_tokens / bundle_tokens) if bundle_tokens else 0.0
+    parse_errors = [fi.relative_path for fi in result.files.values() if fi.parse_error]
+    pre_flag_count = len(parse_errors) + sum(
+        len(fn.pre_flags) for fi in result.files.values() for fn in fi.functions.values()
+    )
     print(
         f"Analyzed: {len(result.files)} files, "
         f"{sum(len(file_info.functions) for file_info in result.files.values())} symbols, "
         f"{len(result.files)} modules"
     )
-    print(f"Analysis kind: {result.config.analysis_kind}")
+    print(f"Mode: {result.config.review_mode} ({result.config.analysis_kind})")
     print(f"Source selection: {result.source_selection}")
     if result.supplemental_files or result.supplemental_skipped:
         print(f"Supplemental files: {len(result.supplemental_files)} bundled, {len(result.supplemental_skipped)} skipped")
     print(f"Roots analyzed: {len(result.root_modules)}")
     print(f"Reached from roots: {result.reachable_count}, not reached: {result.unreachable_count}")
     print(f"Cycles: {len(result.cycles)}")
+    if parse_errors:
+        print(f"Parse errors: {len(parse_errors)} ({', '.join(sorted(parse_errors))})")
+    if pre_flag_count:
+        print(f"Static pre-flags: {pre_flag_count}")
+    if result.source_to_sink_lines:
+        print(f"Source-to-sink paths: {len(result.source_to_sink_lines)}")
     if result.unused_candidates:
         print(f"Possible unused symbols: {len(result.unused_candidates)}")
     if result.hotspots:
@@ -547,9 +620,146 @@ def _print_summary(result: AnalysisResult, bundle_path: Path, ir_dir: Path | Non
         print(f"Retained: {retained_percent:.1f}% of estimated original tokens")
         if compression:
             print(f"Compression: {compression:.1f}x")
+    _print_token_breakdown(result)
+    if result.semantic_note.startswith("Type checker not installed"):
+        print("Tip: install 'ty' (pip install ty) for automatic static type checking.")
     print("")
     print(f"LLM bundle: {bundle_path}")
-    print(f"IR: {ir_dir if ir_dir is not None else 'skipped (--no-ir)'}")
+
+
+def _print_token_breakdown(result: AnalysisResult, top_n: int = 5) -> None:
+    entries: list[tuple[str, int, str]] = [
+        (fi.relative_path, fi.estimated_tokens, "py") for fi in result.files.values()
+    ]
+    entries.extend(
+        (sf.relative_path, sf.estimated_tokens, "sup") for sf in result.supplemental_files
+    )
+    total_input = sum(tokens for _, tokens, _ in entries)
+    if total_input > 0:
+        entries.sort(key=lambda item: (-item[1], item[0]))
+        shown = entries[:top_n]
+        rest = entries[top_n:]
+        print(f"Input token share (100.0% of {total_input:,} original tokens):")
+        rows = [(path, tokens) for path, tokens, _ in shown]
+        if rest:
+            rows.append((f"Other {len(rest)} files", sum(tokens for _, tokens, _ in rest)))
+        for label, tokens, pct in _percentages_summing_to_100(rows, total_input):
+            print(f"  - {label}: {tokens:,} ({pct:.1f}%)")
+
+        dir_items = _directory_token_buckets(entries)
+        if len(dir_items) >= 2 and len(entries) > top_n:
+            shown_dirs = dir_items[:top_n]
+            rest_dirs = dir_items[top_n:]
+            print(f"Input token share by directory (100.0% of {total_input:,} original tokens):")
+            dir_rows = [
+                (f"{bucket} ({count} {'file' if count == 1 else 'files'})", tokens)
+                for bucket, (tokens, count) in shown_dirs
+            ]
+            if rest_dirs:
+                rest_file_count = sum(count for _, (_, count) in rest_dirs)
+                rest_token_sum = sum(tokens for _, (tokens, _) in rest_dirs)
+                dir_rows.append((f"Other {len(rest_dirs)} dirs ({rest_file_count} files)", rest_token_sum))
+            for label, tokens, pct in _percentages_summing_to_100(dir_rows, total_input):
+                print(f"  - {label}: {tokens:,} ({pct:.1f}%)")
+
+        if len(entries) >= 3:
+            dist_line, skew_notes = _token_distribution_summary(entries, total_input, dir_items, top_n)
+            print(dist_line)
+            if skew_notes:
+                print(f"Token skew: {'; '.join(skew_notes)}")
+
+    if result.config.review_mode == "full" and result.bundle_tokens > 0:
+        py_tokens = sum(fi.estimated_tokens for fi in result.files.values())
+        sup_tokens = sum(sf.estimated_tokens for sf in result.supplemental_files)
+        wrapper_tokens = max(0, result.bundle_tokens - py_tokens - sup_tokens)
+        comp_rows = [(f"Python source ({len(result.files)} files)", py_tokens)]
+        if sup_tokens:
+            comp_rows.append((f"Supplemental ({len(result.supplemental_files)} files)", sup_tokens))
+        comp_rows.append(("Analysis & navigation wrapper", wrapper_tokens))
+        comp_total = sum(tokens for _, tokens in comp_rows)
+        print(f"Bundle composition (100.0% of {comp_total:,} bundle tokens):")
+        for label, tokens, pct in _percentages_summing_to_100(comp_rows, comp_total):
+            print(f"  - {label}: {tokens:,} ({pct:.1f}%)")
+
+
+def _dir_bucket(relative_path: str) -> str:
+    parts = Path(relative_path).parts
+    if len(parts) <= 1:
+        return "(root)"
+    if len(parts) == 2:
+        return parts[0]
+    return f"{parts[0]}/{parts[1]}"
+
+
+def _directory_token_buckets(
+    entries: list[tuple[str, int, str]],
+) -> list[tuple[str, tuple[int, int]]]:
+    totals: dict[str, list[int]] = {}
+    for path, tokens, _ in entries:
+        bucket = _dir_bucket(path)
+        pair = totals.setdefault(bucket, [0, 0])
+        pair[0] += tokens
+        pair[1] += 1
+    items = [(bucket, (pair[0], pair[1])) for bucket, pair in totals.items()]
+    items.sort(key=lambda item: (-item[1][0], item[0]))
+    return items
+
+
+def _token_distribution_summary(
+    entries: list[tuple[str, int, str]],
+    total_input: int,
+    dir_items: list[tuple[str, tuple[int, int]]],
+    top_n: int,
+) -> tuple[str, list[str]]:
+    sorted_counts = sorted(tokens for _, tokens, _ in entries)
+    n = len(sorted_counts)
+    mid = n // 2
+    median = sorted_counts[mid] if n % 2 == 1 else (sorted_counts[mid - 1] + sorted_counts[mid]) // 2
+    p90 = sorted_counts[min(n - 1, int(0.9 * (n - 1)))]
+    max_tok = sorted_counts[-1]
+    ratio_str = f"{max_tok / median:.1f}x median" if median > 0 else "n/a"
+    shown_count = min(top_n, n)
+    top_pct = sum(tokens for _, tokens, _ in entries[:shown_count]) / total_input * 100.0
+    dist_line = (
+        f"Token distribution: {n} files | median {median:,} | p90 {p90:,} | "
+        f"max {max_tok:,} ({ratio_str}) | top-{shown_count} = {top_pct:.1f}%"
+    )
+    skew_notes: list[str] = []
+    if n >= 10:
+        outliers = [
+            entry
+            for entry in entries
+            if entry[1] >= 10_000
+            and (entry[1] / total_input >= 0.10 or (median > 0 and entry[1] >= 15 * median))
+        ]
+        if outliers:
+            noun = "file" if len(outliers) == 1 else "files"
+            skew_notes.append(f"{len(outliers)} unusually large {noun} (max {max_tok:,} tokens, {ratio_str})")
+    if n >= 20 and top_pct < 20.0 and dir_items:
+        top_dir, (top_dir_tokens, top_dir_count) = dir_items[0]
+        top_dir_pct = top_dir_tokens / total_input * 100.0
+        if top_dir_pct >= 40.0:
+            skew_notes.append(
+                f"long tail clustered in {top_dir} ({top_dir_pct:.1f}% across {top_dir_count} files)"
+            )
+    return dist_line, skew_notes
+
+
+def _percentages_summing_to_100(
+    rows: list[tuple[str, int]], total: int
+) -> list[tuple[str, int, float]]:
+    if not rows or total <= 0:
+        return []
+    result: list[tuple[str, int, float]] = []
+    allocated = 0.0
+    for idx, (label, tokens) in enumerate(rows):
+        if idx == len(rows) - 1:
+            pct = max(0.0, round(100.0 - allocated, 1))
+        else:
+            pct = round(tokens / total * 100.0, 1)
+            allocated += pct
+        result.append((label, tokens, pct))
+    return result
 
 
 if __name__ == "__main__":
