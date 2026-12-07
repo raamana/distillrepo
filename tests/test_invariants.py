@@ -120,21 +120,42 @@ class DogfoodingAndAuditorTests(unittest.TestCase):
             self.assertFalse(bad_header.ok)
             self.assertTrue(any("missing '# Distillrepo Review Bundle'" in i for i in bad_header.issues))
 
-            # 1. Tampered source body in full mode
+            # 1. Tampered source body in compact full mode
             tampered_src = bundle_text.replace("return 42", "return 99")
             r_src = audit_bundle(tampered_src, pkg)
             self.assertFalse(r_src.ok)
-            self.assertTrue(any("Source mismatch" in i for i in r_src.issues))
+            self.assertTrue(any("AST mismatch" in i for i in r_src.issues))
 
-            # 2. Tampered Repo Map span + Closing Index disagreement
-            tampered_span = bundle_text.replace("b.py:helper L1-2", "b.py:helper L1-99", 1)
-            r_span = audit_bundle(tampered_span, pkg)
-            self.assertFalse(r_span.ok)
-            self.assertTrue(any("span mismatch" in i for i in r_span.issues))
-            self.assertTrue(any("disagree" in i for i in r_span.issues))
+            # 1b. Verbatim mode detects raw source mismatch
+            cfg_verbatim = Config(
+                package_root=pkg,
+                package_name="pkg",
+                entry_point_module="a.py",
+                entry_point_function="main",
+                review_mode="full",
+                use_jedi=False,
+                use_radon=False,
+                use_vulture=False,
+                use_ruff=False,
+                use_pyright=False,
+                analysis_kind="application",
+                compact=False,
+            )
+            verbatim_text = write_outputs(cfg_verbatim)["bundle_path"].read_text(encoding="utf-8")
+            self.assertTrue(audit_bundle(verbatim_text, pkg).ok)
+            r_vsrc = audit_bundle(verbatim_text.replace("return 42", "return 99"), pkg)
+            self.assertFalse(r_vsrc.ok)
+            self.assertTrue(any("Source mismatch" in i for i in r_vsrc.issues))
+
+            # 2. Tampered Repo Map symbol + Closing Index / Midpoint disagreement
+            tampered_sym = bundle_text.replace("b.py:helper", "b.py:renamed", 1)
+            r_sym = audit_bundle(tampered_sym, pkg)
+            self.assertFalse(r_sym.ok)
+            self.assertTrue(any("not found on disk" in i for i in r_sym.issues))
+            self.assertTrue(any("disagree" in i for i in r_sym.issues))
 
             # 3. Missing symbol on disk in Repo Map
-            fake_sym = bundle_text.replace("# Repo Map\n", "# Repo Map\n- b.py:ghost L1-2 refs=0 | def ghost()\n")
+            fake_sym = bundle_text.replace("# Repo Map\n", "# Repo Map\n- b.py:ghost refs=0 | def ghost()\n")
             r_ghost = audit_bundle(fake_sym, pkg)
             self.assertFalse(r_ghost.ok)
             self.assertTrue(any("not found on disk" in i for i in r_ghost.issues))
@@ -183,10 +204,10 @@ class DogfoodingAndAuditorTests(unittest.TestCase):
                 "# Distillrepo Review Bundle\n"
                 "# Package: pkg | Mode: full | Entry: b.py:helper | Files: 1\n"
                 "# Start Here\n# Hotspots [HEURISTIC]\n- none\n# Cycles [OBSERVED]\n- none\n"
-                "# Repo Map\n- b.py:helper L1-2 refs=0 | def helper()\n"
+                "# Repo Map\n- b.py:helper refs=0 | def helper()\n"
                 "# Source\n# FILE: b.py\n# MODULE: pkg.b\n# MODE: full\n# IMPORTS: none\n# IMPORTED BY: none\n\n"
-                "def helper():\n    return 42\n\n# Midpoint\n- b.py:helper L1-2\n"
-                "# Closing Index\n- b.py:helper L1-2\n# Review Notes\n"
+                "def helper():\n    return 42\n\n# Midpoint\n- b.py:helper\n"
+                "# Closing Index\n- b.py:helper\n# Review Notes\n"
             )
             r_one = audit_bundle(one_file_bad, pkg)
             self.assertTrue(any("Unexpected # Midpoint" in i for i in r_one.issues))
@@ -216,6 +237,138 @@ class DogfoodingAndAuditorTests(unittest.TestCase):
                     cli.main()
             self.assertEqual(ctx.exception.code, 1)
             self.assertIn("audit failed", stderr_buf.getvalue())
+
+    def test_compact_mode_ast_auditor_verifies_folding_and_catches_tampering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "pkg"
+            pkg.mkdir()
+            dict_body = ",\n".join(f'    "k{i:03d}": "payload_value_for_dict_{i:03d}"' for i in range(45))
+            list_body = ",\n".join(f'    "payload_value_for_list_{i:03d}"' for i in range(45))
+            tuple_body = ",\n".join(f'    "payload_value_for_tuple_{i:03d}"' for i in range(45))
+            set_body = ",\n".join(f'    "payload_value_for_set_{i:03d}"' for i in range(45))
+            (pkg / "data.py").write_text(
+                "# License boilerplate header\n"
+                '"""\n'
+                "Data tables module. Extra details.\n\n"
+                "Long explanation.\n"
+                '"""\n'
+                f"D = {{\n{dict_body}\n}}\n"
+                f"L = [\n{list_body}\n]\n"
+                f"T = (\n{tuple_body}\n)\n"
+                f"S = {{\n{set_body}\n}}\n"
+                "DYN = {'a': compute(1), 'b': compute(2), 'c': compute(3), 'd': compute(4)}\n"
+                "DYN_L = [compute(1), compute(2), compute(3), compute(4)]\n"
+                "NEG = [" + ", ".join(str(-i) for i in range(500)) + "]\n"
+                "class EmptyDoc:\n"
+                '    """\n'
+                "    non sentence body\n"
+                '    """\n'
+                "class KeptSoleDoc:\n"
+                '    """\n'
+                "    Complete sole summary.\n\n"
+                "    Extra lines.\n"
+                '    """\n'
+                "def long_with_trailing_comment(x: int) -> int:\n"
+                + "".join(f"    x += {i}\n" for i in range(42))
+                + "    return x\n"
+                + "    # trailing boilerplate inside function span\n"
+                "def compute(x: int) -> int:\n"
+                "    # ordinary comment\n"
+                "    val = 1  # type: ignore[assignment]\n"
+                "    return x + val\n",
+                encoding="utf-8",
+            )
+            (pkg / "main.py").write_text(
+                "from .data import compute\n\ndef main() -> int:\n    return compute(1)\n",
+                encoding="utf-8",
+            )
+            cfg = Config(
+                package_root=pkg,
+                package_name="pkg",
+                entry_point_module="main.py",
+                entry_point_function="main",
+                review_mode="full",
+                use_jedi=False,
+                use_radon=False,
+                use_vulture=False,
+                use_ruff=False,
+                use_pyright=False,
+                analysis_kind="application",
+            )
+            out = write_outputs(cfg)
+            bundle = out["bundle_path"].read_text(encoding="utf-8")
+            self.assertIn("# Source fidelity: AST-equivalent compact", bundle)
+            self.assertIn('"__distill_omitted__": 42', bundle)
+            self.assertIn('"__distill_omitted__:42"', bundle)
+            self.assertIn("# type: ignore[assignment]", bundle)
+            self.assertNotIn("License boilerplate header", bundle)
+            self.assertNotIn("ordinary comment", bundle)
+            report = audit_bundle(bundle, pkg)
+            self.assertTrue(report.ok, report.issues)
+
+            # Tamper omitted count in folded dict
+            self.assertFalse(audit_bundle(bundle.replace('"__distill_omitted__": 42', '"__distill_omitted__": 41'), pkg).ok)
+            # Tamper omitted count / non-digit sentinel in folded list
+            self.assertFalse(audit_bundle(bundle.replace('"__distill_omitted__:42"', '"__distill_omitted__:99"', 1), pkg).ok)
+            self.assertFalse(audit_bundle(bundle.replace('"__distill_omitted__:42"', '"__distill_omitted__:abc"', 1), pkg).ok)
+            # Tamper kept sample key/value in folded dict and sample element in folded list
+            self.assertFalse(audit_bundle(bundle.replace('"k000"', '"k999"'), pkg).ok)
+            self.assertFalse(audit_bundle(bundle.replace('"payload_value_for_dict_000"', '"tampered"'), pkg).ok)
+            self.assertFalse(audit_bundle(bundle.replace('"payload_value_for_list_000"', '"tampered"'), pkg).ok)
+            # Forging a folded sentinel on a non-constant dict/list must fail
+            self.assertFalse(
+                audit_bundle(bundle.replace("'c': compute(3)", '"__distill_omitted__": 1'), pkg).ok
+            )
+            self.assertFalse(
+                audit_bundle(bundle.replace("compute(3),", '"__distill_omitted__:1",', 1), pkg).ok
+            )
+            # Sole-docstring class replaced with non-pass or body statement dropped or node type changed
+            self.assertFalse(audit_bundle(bundle.replace("class EmptyDoc:\n    pass", "class EmptyDoc:\n    x = 1"), pkg).ok)
+            self.assertFalse(audit_bundle(bundle.replace("    val = 1  # type: ignore[assignment]\n", ""), pkg).ok)
+            self.assertFalse(audit_bundle(bundle.replace("return x + val", "return x - val"), pkg).ok)
+            # Tamper int 1 -> bool True (Python True == 1 must NOT fool AST auditor)
+            self.assertFalse(audit_bundle(bundle.replace("val = 1", "val = True"), pkg).ok)
+            # Inject fake docstring where disk had none
+            self.assertFalse(
+                audit_bundle(bundle.replace("def compute(x: int) -> int:\n", 'def compute(x: int) -> int:\n    """Fake."""\n'), pkg).ok
+            )
+            # SyntaxError introduced in compacted bundle
+            r_syn = audit_bundle(bundle.replace("return x + val", "return x +"), pkg)
+            self.assertFalse(r_syn.ok)
+            self.assertTrue(any("SyntaxError in compacted bundle" in i for i in r_syn.issues))
+
+            # CLI --verbatim flag round-trip + CLI compact summary output
+            out_compact = Path(tmp) / "compact.py"
+            buf_c = io.StringIO()
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    ["distillrepo", str(pkg), "--no-git", "--no-jedi", "--no-radon", "--no-vulture", "--no-ruff", "--no-typecheck", "--output", str(out_compact)],
+                ),
+                redirect_stdout(buf_c),
+            ):
+                rc = cli.main()
+            self.assertEqual(rc, 0)
+            self.assertIn("compacted from", buf_c.getvalue())
+            self.assertIn("Audit: OK", buf_c.getvalue())
+
+            out_verb = Path(tmp) / "verbatim.py"
+            buf_v = io.StringIO()
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    ["distillrepo", str(pkg), "--no-git", "--verbatim", "--no-jedi", "--no-radon", "--no-vulture", "--no-ruff", "--no-typecheck", "--output", str(out_verb)],
+                ),
+                redirect_stdout(buf_v),
+            ):
+                rc_v = cli.main()
+            self.assertEqual(rc_v, 0)
+            self.assertIn("Audit: OK", buf_v.getvalue())
+            verb_text = out_verb.read_text(encoding="utf-8")
+            self.assertIn("# Source fidelity: verbatim", verb_text)
+            self.assertIn("# License boilerplate header", verb_text)
 
     def test_cli_verifies_by_default_and_supports_no_verify(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

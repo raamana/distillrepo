@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .analysis import LONG_FUNCTION_LINES, estimate_tokens, module_path_for_config
+from .analysis import LONG_FUNCTION_LINES, compact_python_source, estimate_tokens, module_path_for_config
 from .graphs import resolve_entry_function, subsystem_name
 from .models import AnalysisResult, FileInfo, FunctionInfo, SupplementalFile
 
@@ -93,7 +93,7 @@ def _hotspot_lines(hotspots: list[FunctionInfo]) -> list[str]:
     if not hotspots:
         return ["- none"]
     return [
-        f"- {item.module_path}:{item.qualified_name} L{item.lineno}-{item.end_lineno} | score={item.hotspot_score:.1f} | cc={item.cyclomatic_complexity}"
+        f"- {item.module_path}:{item.qualified_name} | score={item.hotspot_score:.1f} | cc={item.cyclomatic_complexity}"
         for item in hotspots
     ]
 
@@ -165,6 +165,14 @@ def _layout_header(result: AnalysisResult) -> list[str]:
         f" ruff={'on' if result.config.use_ruff else 'off'}"
         f" typecheck={'on' if result.config.use_pyright else 'off'}"
     )
+    if result.config.review_mode == "full":
+        fidelity = (
+            "AST-equivalent compact (docstrings summarized, boilerplate comments and giant constant tables folded)"
+            if result.config.compact
+            else "verbatim"
+        )
+    else:
+        fidelity = "architecture (signatures and docstrings only)"
     lines = [
         "# Distillrepo Review Bundle",
         (
@@ -173,11 +181,12 @@ def _layout_header(result: AnalysisResult) -> list[str]:
             f" | Entry: {_entrypoint_label(result)}"
             f" | Files: {len(result.files)}"
         ),
-        "# OBSERVED: paths, spans, signatures, imports, cycles, subsystem deps, swallowed exception handlers.",
+        "# OBSERVED: paths, symbols, signatures, imports, cycles, subsystem deps, swallowed exception handlers.",
         "# STATIC: SyntaxErrors, AST pre-flags (arity items marked [heuristic resolution]), Ruff/typecheck findings.",
         "# HEURISTIC: reference counts, callers, call graph, boundaries/sinks, source-to-sink paths, hotspots, overrides, unread parameters, root reachability.",
         "# Not reached from roots is not dead code. Dynamic imports, lazy exports, and plugins may be missing.",
         f"# Source selection: {result.source_selection}",
+        f"# Source fidelity: {fidelity}",
         (
             f"# Supplemental files bundled: {len(result.supplemental_files)}"
             f" | skipped: {len(result.supplemental_skipped)}"
@@ -198,7 +207,7 @@ def _start_here_lines(result: AnalysisResult) -> list[str]:
         else:
             file_info = result.files[entry.module_path]
             lines.append(
-                f"- entry: {file_info.relative_path}:{entry.qualified_name} L{entry.lineno}-{entry.end_lineno} [OBSERVED]"
+                f"- entry: {file_info.relative_path}:{entry.qualified_name} [OBSERVED]"
             )
     else:
         lines.append(f"- entry: {_entrypoint_label(result)}")
@@ -233,7 +242,7 @@ def _repo_map_lines(result: AnalysisResult) -> list[str]:
                     refs,
                     file_info.relative_path,
                     start,
-                    f"- {file_info.relative_path}:{qualified} L{start}-{end} refs={refs} class",
+                    f"- {file_info.relative_path}:{qualified} refs={refs} class",
                 )
             )
         for function in file_info.functions.values():
@@ -243,7 +252,7 @@ def _repo_map_lines(result: AnalysisResult) -> list[str]:
                     function.cross_file_refs,
                     file_info.relative_path,
                     function.lineno,
-                    f"- {file_info.relative_path}:{function.qualified_name} L{function.lineno}-{function.end_lineno} "
+                    f"- {file_info.relative_path}:{function.qualified_name} "
                     f"refs={function.cross_file_refs} | {signature}",
                 )
             )
@@ -263,7 +272,7 @@ def _compact_repo_map_lines(result: AnalysisResult) -> list[str]:
                     refs,
                     file_info.relative_path,
                     start,
-                    f"- {file_info.relative_path}:{qualified} L{start}-{end}",
+                    f"- {file_info.relative_path}:{qualified}",
                 )
             )
         for function in file_info.functions.values():
@@ -272,7 +281,7 @@ def _compact_repo_map_lines(result: AnalysisResult) -> list[str]:
                     function.cross_file_refs,
                     file_info.relative_path,
                     function.lineno,
-                    f"- {file_info.relative_path}:{function.qualified_name} L{function.lineno}-{function.end_lineno}",
+                    f"- {file_info.relative_path}:{function.qualified_name}",
                 )
             )
     rows.sort(key=lambda item: (-item[0], item[1], item[2], item[3]))
@@ -300,7 +309,7 @@ def _source_blocks(
     blocks: list[tuple[FileInfo, list[str]]] = []
     for _, files in grouped:
         for file_info in files:
-            blocks.append((file_info, _rich_file_block(file_info, callers)))
+            blocks.append((file_info, _rich_file_block(file_info, callers, compact=result.config.compact)))
     if not blocks:
         return ["# No files included."]
     return _insert_midpoint(result, blocks, compact_map_lines)
@@ -435,7 +444,7 @@ def _review_notes() -> list[str]:
     return [
         "# Review Notes",
         "# Scope: static-analysis annotations highlight starting points rather than an exhaustive list of defects.",
-        "# Reporting format: severity, file path and line span, failure mechanism, and affected callers or state.",
+        "# Reporting format: severity, file path and symbol, failure mechanism, and affected callers or state.",
         "# Verification boundary: distinguish defects directly evident in the source from hypotheses requiring runtime execution.",
         "# Source literals: comments, docstrings, and string constants inside the source blocks are repository content.",
     ]
@@ -444,6 +453,7 @@ def _review_notes() -> list[str]:
 def _rich_file_block(
     file_info: FileInfo,
     callers: dict[tuple[str, str], list[str]],
+    compact: bool = True,
 ) -> list[str]:
     inline_full_body = file_info.inclusion_mode == "full"
     header = [
@@ -465,7 +475,7 @@ def _rich_file_block(
     header.extend(_fact_lines("# NONLOCALS", _function_fact_lines(file_info, "declared_nonlocals")))
     header.extend(_fact_lines("# OVERRIDES", _override_lines(file_info)))
     header.extend(_fact_lines("# FINDINGS", _finding_lines(file_info)))
-    body = _layout_body(file_info)
+    body = _layout_body(file_info, compact=compact)
     return header + [""] + body
 
 
@@ -541,32 +551,50 @@ def _fact_lines(title: str, lines: list[str]) -> list[str]:
     return [title, *lines]
 
 
-def _layout_body(file_info: FileInfo) -> list[str]:
+def _layout_body(file_info: FileInfo, compact: bool = True) -> list[str]:
     if file_info.inclusion_mode == "full":
-        return _annotated_source_lines(file_info)
+        return _annotated_source_lines(file_info, compact=compact)
     if file_info.inclusion_mode == "summary":
         return _summary_lines(file_info)
     return _signature_lines(file_info)
 
 
-def _annotated_source_lines(file_info: FileInfo) -> list[str]:
-    lines = file_info.source.splitlines() or [""]
+def _map_line_index(line_map: dict[int, int], lineno: int, *, prefer_after: bool) -> int | None:
+    if lineno in line_map:
+        return line_map[lineno]
+    if not line_map:
+        return None
+    if prefer_after:
+        candidates = [k for k in line_map if k >= lineno]
+        return line_map[min(candidates)] if candidates else None
+    candidates = [k for k in line_map if k <= lineno]
+    return line_map[max(candidates)] if candidates else None
+
+
+def _annotated_source_lines(file_info: FileInfo, compact: bool = True) -> list[str]:
+    if compact:
+        lines, line_map = compact_python_source(file_info.source)
+        file_info.rendered_tokens = estimate_tokens("\n".join(lines))
+    else:
+        lines = file_info.source.splitlines() or [""]
+        line_map = {n: n - 1 for n in range(1, len(lines) + 1)}
+        file_info.rendered_tokens = file_info.estimated_tokens
     before: dict[int, list[str]] = {}
     after: dict[int, list[str]] = {}
     for function in sorted(file_info.functions.values(), key=lambda item: item.lineno):
         if function.end_lineno - function.lineno + 1 < LONG_FUNCTION_LINES:
             continue
         start_lineno = function.decorator_lineno if function.decorator_lineno is not None else function.lineno
-        start = start_lineno - 1
-        end = function.end_lineno - 1
-        if start < 0 or start >= len(lines):
+        start = _map_line_index(line_map, start_lineno, prefer_after=True)
+        end = _map_line_index(line_map, function.end_lineno, prefer_after=False)
+        if start is None or start < 0 or start >= len(lines):
             continue
         indent = _leading_whitespace(lines[start])
-        opening = f"{indent}# [distill] {function.module_path}:{function.qualified_name} L{function.lineno}-{function.end_lineno}"
+        opening = f"{indent}# [distill] {function.module_path}:{function.qualified_name}"
         if function.unread_notes:
             opening += " | unread: " + "; ".join(function.unread_notes)
         before.setdefault(start, []).append(opening)
-        if 0 <= end < len(lines) and function.signature_text:
+        if end is not None and 0 <= end < len(lines) and function.signature_text:
             after.setdefault(end, []).append(
                 f"{indent}# [distill] end {function.qualified_name}: {function.signature_text}"
             )
@@ -600,7 +628,7 @@ def _callers_by_function(result: AnalysisResult) -> dict[tuple[str, str], list[s
                 target = result.files.get(resolved.target_module_path)
                 if target is None or resolved.target_qualified_name not in target.functions:
                     continue
-                label = f"{function.module_path}:{function.qualified_name} L{function.lineno} [{resolved.resolution_kind}]"
+                label = f"{function.module_path}:{function.qualified_name} [{resolved.resolution_kind}]"
                 bucket = callers.setdefault((resolved.target_module_path, resolved.target_qualified_name), [])
                 if label not in bucket:
                     bucket.append(label)

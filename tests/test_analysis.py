@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from distillrepo.analysis import analyze_files, normalize_source_whitespace, resolve_import_from
+from distillrepo.analysis import analyze_files, compact_python_source, normalize_source_whitespace, resolve_import_from
 from distillrepo.api import analyze
 from distillrepo.graphs import render_call_graph
 from distillrepo.models import Config
@@ -40,6 +40,121 @@ class SourceCleaningTests(unittest.TestCase):
                 ]
             ),
         )
+
+    def test_compact_python_source_docstrings_comments_tables_and_edge_cases(self) -> None:
+        big_dict_items = ",\n".join(f'    "key_{i:03d}": "value_payload_for_testing_table_{i:03d}"' for i in range(45))
+        big_list_items = ",\n".join(f'    "list_payload_item_number_{i:03d}_padding"' for i in range(45))
+        big_tuple_items = ",\n".join(f'    "tuple_payload_item_number_{i:03d}_padding"' for i in range(45))
+        big_set_items = ",\n".join(f'    "set_payload_item_number_{i:03d}_padding"' for i in range(45))
+        src = (
+            "#!/usr/bin/env python3\r\n"
+            "# -*- coding: utf-8 -*-\r\n"
+            "# Copyright 2026 Example Corp. Licensed under Apache 2.0.\r\n"
+            '"""\r\n'
+            "Module overview sentence. Extra detail that should be omitted.\r\n\r\n"
+            "Args:\r\n"
+            "    nothing: detailed notes.\r\n"
+            '"""\r\n\r\n\r\n'
+            "# Regular narration comment to drop\r\n"
+            "def keep_single_line() -> int:\r\n"
+            '    """Already concise single-line docstring."""\r\n'
+            "    # TODO: check edge case\r\n"
+            "    # FIXME: handle timeout\r\n"
+            "    x = 1  # type: ignore[assignment]\r\n"
+            "    y = 2  # noqa: F841\r\n"
+            "    z = 3  # plain inline comment\r\n"
+            "    return x + z\r\n\r\n"
+            "def drop_non_sentence_doc():\r\n"
+            '    """\r\n'
+            "    incomplete fragment without terminal punctuation\r\n"
+            "    and more lines\r\n"
+            '    """\r\n'
+            "    return 7\r\n\r\n"
+            "class OnlyDoc:\r\n"
+            '    """\r\n'
+            "    non sentence sole docstring\r\n"
+            '    """\r\n\r\n'
+            "def backslash_doc():\r\n"
+            '    r"""\r\n'
+            r"    Match \d+ tokens cleanly." "\r\n"
+            "    Extra line.\r\n"
+            '    """\r\n'
+            "    return 1\r\n\r\n"
+            'def inline_doc(): """Keep inline."""\r\n\r\n'
+            "MULTILINE = '''\r\n"
+            "# not a comment\r\n\r\n\r\n"
+            "kept blank lines inside string\r\n"
+            "'''\r\n\r\n"
+            f"BIG_DICT = {{\n{big_dict_items}\n}}\n"
+            f"BIG_LIST = [\n{big_list_items}\n]\n"
+            f"BIG_TUPLE = (\n{big_tuple_items}\n)\n"
+            f"BIG_SET = {{\n{big_set_items}\n}}\n"
+            "DYNAMIC = [keep_single_line() for _ in range(50)]\n"
+        )
+        lines, line_map = compact_python_source(src)
+        text = "\n".join(lines)
+        self.assertIn("#!/usr/bin/env python3", text)
+        self.assertIn("# -*- coding: utf-8 -*-", text)
+        self.assertNotIn("Copyright 2026", text)
+        self.assertNotIn("Regular narration comment", text)
+        self.assertNotIn("plain inline comment", text)
+        self.assertIn('"""Module overview sentence."""', text)
+        self.assertNotIn("Extra detail that should be omitted", text)
+        self.assertIn('"""Already concise single-line docstring."""', text)
+        self.assertIn("# TODO: check edge case", text)
+        self.assertIn("# FIXME: handle timeout", text)
+        self.assertIn("# type: ignore[assignment]", text)
+        self.assertIn("# noqa: F841", text)
+        self.assertNotIn("incomplete fragment", text)
+        self.assertIn("class OnlyDoc:\n    pass", text)
+        self.assertIn("'Match \\\\d+ tokens cleanly.'", text)
+        self.assertIn('def inline_doc(): """Keep inline."""', text)
+        self.assertIn("# not a comment\n\n\nkept blank lines inside string", text)
+        self.assertIn('"__distill_omitted__": 42', text)
+        self.assertIn('"__distill_omitted__:42"', text)
+        self.assertIn("DYNAMIC = [keep_single_line() for _ in range(50)]", text)
+        self.assertTrue(line_map)
+
+        # Edge cases: empty, comment-only, syntax error, no trailing newline,
+        # blank-only/short docstrings, unary constants, comments inside folded table
+        self.assertEqual(compact_python_source("")[0], [""])
+        self.assertEqual(compact_python_source("# only boilerplate license\n")[0], [""])
+        bad_lines, _ = compact_python_source("def broken(:\n    pass\n")
+        self.assertEqual(bad_lines, ["def broken(:", "    pass"])
+        # No trailing newline, empty docstring, too-short docstring, unary negative in folded dict with inner comment
+        neg_items = "\n".join(
+            f'    "neg_key_{i:03d}": -{i},  # inner comment {i}' for i in range(45)
+        )
+        non_const_items = ",\n".join(f'    "nc_key_{i:03d}": f({i})' for i in range(45))
+        edge_src = (
+            "def f(x):\n"
+            '    """\n\n    """\n'
+            "    return x\n"
+            "def g():\n"
+            '    """\n'
+            "    Hi.\n"
+            '    """\n'
+            "    return 1\n"
+            f"NEG_TABLE = {{\n{neg_items}\n}}\n"
+            f"NON_CONST = {{\n{non_const_items}\n}}\n"
+            "TAIL = 1"
+        )
+        edge_lines, _ = compact_python_source(edge_src)
+        edge_text = "\n".join(edge_lines)
+        self.assertIn('"__distill_omitted__": 42', edge_text)
+        self.assertNotIn("inner comment", edge_text)
+        self.assertIn("f(0)", edge_text)
+        self.assertTrue(edge_text.endswith("TAIL = 1"))
+
+        # Consecutive bare string literals (Sphinx-Gallery style): must not drop body[0] and promote body[1]
+        sphinx_src = '"""\n====\nBanner\n====\n"""\n"""\nSecond bare string literal.\n"""\nx = 1\n'
+        sphinx_lines, _ = compact_python_source(sphinx_src)
+        self.assertEqual(len(__import__("ast").parse("\n".join(sphinx_lines)).body), 3)
+
+        # Multi-line f-strings (Python 3.12+ FSTRING_START/FSTRING_END): preserve trailing spaces and blank lines inside
+        fstr_src = 'x = 1\nS = f"""\nSELECT   \n\n\n  {x}  \n"""\n'
+        fstr_lines, _ = compact_python_source(fstr_src)
+        self.assertIn("SELECT   \n\n\n  {x}  ", "\n".join(fstr_lines))
 
 
 class StaticAnalysisRegressionTests(unittest.TestCase):

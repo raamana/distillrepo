@@ -498,8 +498,8 @@ class ResolutionAndAnalysisEdgeTests(unittest.TestCase):
             )
             files = analyze_files(sorted(root.rglob("*.py")), cfg)
             overrides = files["pkg.child"].functions["Child.save"].overrides
-            # Points to base method lines L4-5 (not base class L1-5) and excludes unimported pkg.unrelated
-            self.assertEqual(overrides, ["pkg.base:Base.save L4-5"])
+            # Points to base method (excluding unimported pkg.unrelated)
+            self.assertEqual(overrides, ["pkg.base:Base.save"])
 
             resolve_calls(files, cfg)
             try:

@@ -34,17 +34,17 @@ Instead of a raw file dump, every bundle is shaped for U-shaped attention:
   # Static Pre-Flags [STATIC]        (SyntaxErrors, mutable defaults, loop closures, async blocking calls; arity checks marked [heuristic resolution])
   # Boundaries & Sinks [HEURISTIC]   (pattern-matched entry, env, exec, http, db, deserialize, file-write sites)
   # Source-to-Sink Paths [HEURISTIC] (call-graph BFS chains from entry/env -> sensitive sink patterns)
-  # Repo Map                         (every class/function with disk-verified Lstart-end, refs, signatures)
+  # Repo Map                         (every class/function with disk-verified path:symbol, refs, signatures)
   # Subsystem Dependencies [OBSERVED](inter-subsystem edges + subsystem cycles)
   # Import Dependency Tree           (static module import graph)
   # Call Graph                       (entrypoint or inferred multi-root call forest)
 
-[ SOURCE — Subsystem-Grouped, Verbatim in `full` Mode ]
+[ SOURCE — Subsystem-Grouped, AST-Equivalent Compact by Default (`--verbatim` for Raw) ]
   # SUBSYSTEM: ...                   (related modules kept adjacent; per-file callers, overrides, swallowed exceptions)
-  # [distill] ... Lstart-end         (inline scope anchors + unread-param notes + end signatures on >=40-line functions)
+  # [distill] module:symbol          (inline scope anchors + unread-param notes + end signatures on >=40-line functions)
 
 [ MIDDLE — Re-Anchoring Checkpoint ]
-  # Midpoint                         (compact path:symbol Lstart-end index + middle-third files callout)
+  # Midpoint                         (compact path:symbol index + middle-third files callout)
 
 [ END — High-Attention Zone ]
   # Closing Index                    (compact repository index repeated at the end)
@@ -71,15 +71,20 @@ Every run executes built-in AST + graph analysis **and automatically runs fast e
   - **Type checker** (auto-detects `ty` → `pyrefly` → `basedpyright` → `pyright`). Disable with `--no-typecheck`.
   - **Jedi** (cross-file call resolution), **Radon** (cyclomatic complexity & maintainability), **Vulture** (unused-code candidates). Disable with `--no-jedi`, `--no-radon`, `--no-vulture`.
 - **Independent disk-truth verification (ON by default):**
-  - After writing the bundle, [audit.py](file:///Users/Reddy/dev/distillrepo/src/distillrepo/audit.py) independently re-parses the bundle against files on disk (without sharing code with the analyzer or renderer) to verify byte-for-byte `full`-mode source fidelity, exact AST line spans across all three maps, valid `# Static Pre-Flags` line numbers, `SyntaxError` reporting, `# IMPORTS` ↔ `# IMPORTED BY` symmetry, and secret/path confinement. Disable with `--no-verify`.
+  - After writing the bundle, [`audit.py`](src/distillrepo/audit.py) independently re-parses the bundle against files on disk (without sharing code with the analyzer or renderer) to verify **node-for-node AST equivalence** in default compact `full` mode (including folded constant-table element counts and boundary items) — or byte-for-byte equality under `--verbatim` — plus disk-verified `path:symbol` consistency across all three maps, valid `# Static Pre-Flags` line numbers, `SyntaxError` reporting, `# IMPORTS` ↔ `# IMPORTED BY` symmetry, and secret/path confinement. Disable with `--no-verify`.
 
 ---
 
-## Two Modes
+## Two Modes & AST-Preserving Compaction
 
 `distillrepo` deliberately offers only **two** modes — both select the exact same files:
 
-1. **`full` (default everywhere):** Every source line preserved verbatim (disk-audited) plus the full static-analysis scaffolding and supplemental text files. Use this for bug hunting, security audits, refactor reviews, and cross-model second opinions.
+1. **`full` (default everywhere):** 100% of executable Python statements preserved (independently AST-audited against disk) plus the full static-analysis scaffolding and supplemental text files. By default, `full` mode applies **AST-preserving source compaction** that cuts 10%–58% of tokens on comment- and docstring-heavy repos without dropping a single line of control-flow logic:
+   - Collapses multi-line docstrings to their **first complete sentence** (≤140 chars, never chopped mid-sentence; drops docstrings with no complete sentence, emitting `pass` if sole statement). Already-concise single-line docstrings are kept intact.
+   - Strips license headers, boilerplate banners, and narration comments while **keeping** high-signal directives and developer markers (`# type: ignore`, `# noqa`, `# pragma`, `# ruff:`, `# mypy:`, `# pyright:`, `# fmt:`, `# TODO`, `# FIXME`, `# HACK`, `# XXX`, `# BUG`, `# WARNING`, `# INVARIANT`, `# SAFETY`, `#!` shebangs, and PEP 263 `coding:` cookies).
+   - Folds giant pure-constant data containers (`dict`/`list`/`tuple`/`set` with ≥40 items and ≥1 KB) to their first 2 + `"__distill_omitted__": N` + last 1 item — valid Python syntax, zero loss of code logic.
+   - Collapses excess blank lines and trailing whitespace outside string and f-string literals.
+   - Pass **`--verbatim`** to disable compaction and preserve every character, comment, and docstring verbatim.
 2. **`architecture` (`--review-mode architecture`):** Structure-only view containing all maps, graphs, subsystem cycles, boundaries, source-to-sink paths, static pre-flags, and module/class/function signatures + docstrings — with zero function bodies and no supplemental body dumps (typically 5x–20x smaller). Ideal for onboarding onto a 1M+ token repo or doing Pass 1 before running `full` on a specific `--include-path` subsystem.
 
 ---
@@ -107,8 +112,11 @@ pip install "distillrepo[typecheck]"   # installs Astral's `ty`
 # Distill the current repo in `full` mode (auto-uses Git-tracked files when in a Git repo; verified by default)
 distillrepo
 
-# Distill a specific repository path in `full` mode
+# Distill a specific repository path in `full` mode (AST-equivalent compact by default)
 distillrepo path/to/repo
+
+# Keep every comment, docstring, and blank line verbatim
+distillrepo path/to/repo --verbatim
 
 # Structure-only pass for a huge repo (Pass 1)
 distillrepo path/to/repo --review-mode architecture
@@ -140,26 +148,26 @@ By default, `distillrepo` automatically selects **Git-tracked files** whenever t
 
 ## Real-World Verification Benchmarks
 
-Verified across **45 diverse open-source Python repositories (89 runs)** passing independent disk-truth auditing with zero stderr:
+Verified across **106 real open-source Python repositories** passing independent disk-truth **AST-equivalence auditing** with zero stderr (`scipy`, `numpy`, `scikit-learn`, `statsmodels`, `matplotlib`, `networkx`, `pydicom`, `nilearn`, `dipy`, `rich`, `adk-python`, `pydantic-ai`, `openai-agents-python`, `giskard`, `the-algorithm`, `hatch`, `datalad`, `xgboost`, `auto-sklearn`, etc.):
 
-| Repo | Shape | Mode | Time | Files / Symbols | Original → Bundle Tokens | Overhead / Compression | Audit |
-| --- | --- | --- | ---: | --- | --- | --- | --- |
-| `simple-evals` | Eval suite | `--git` (`full`, Jedi on) | 6.2s | 18 / 101 | 65,226 → 77,788 | +19.3% overhead | OK |
-| `rich` | Utility library | `full` (Jedi on) | 10.9s | 100 / 833 | 295,361 → 386,191 | +30.8% overhead | OK |
-| `hatch` | CLI / packaging (`src/`) | `--git` (`full`) | 2.2s | 155 / 767 | 210,886 → 296,302 | +40.5% overhead | OK |
-| `seaborn` | Plotting library | `--git` (`full`) | 1.4s | 68 / 418 | 228,751 → 277,764 | +21.4% overhead | OK |
-| `adk-python` | Namespace pkg (`src/google/`) | `--git` (`full`) | 2.3s | 263 / 844 | 309,386 → 478,951 | +54.8% overhead | OK |
-| `pydantic-ai` | Monorepo SDK | `--git` (`full`) | 6.2s | 279 / 2,410 | 1,059,099 → 1,491,989 | +40.9% overhead | OK |
-| `openai-agents-python` | Agent SDK (`src/`) | `--git` (`full`) | 5.4s | 305 / 2,190 | 1,119,026 → 1,477,416 | +32.0% overhead | OK |
-| `networkx` | Large API library | `full` | 6.4s | 288 / 1,973 | 1,008,946 → 1,250,153 | +23.9% overhead | OK |
-| `dipy` | Cython/Python science lib | `--git` (`full`) | 4.3s | 257 / 1,649 | 922,790 → 1,114,128 | +20.7% overhead | OK |
-| `xgboost` | Polyglot C++/R/Py repo | `--git` (`full`) | 0.7s | 41 / 141 | 981,661 → 1,009,952 | +2.9% overhead | OK |
+| Repo | Original Tokens | Verbatim Bundle | Compact Bundle (Default) | Saved vs Verbatim | vs Raw Repo | AST Audit |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `pydicom` | 897,554 | 985,215 | 411,022 | **−58.3%** | **−54.2%** | OK |
+| `networkx` | 1,350,300 | 1,638,353 | 991,121 | **−39.5%** | **−26.6%** | OK |
+| `nilearn` | 630,702 | 757,659 | 584,738 | **−22.8%** | **−7.3%** | OK |
+| `dipy` | 923,908 | 1,114,937 | 895,706 | **−19.7%** | **−3.1%** | OK |
+| `adk-python` | 309,386 | 478,996 | 401,100 | **−16.3%** | +29.6% | OK |
+| `rich` | 839,324 | 949,685 | 806,071 | **−15.1%** | **−4.0%** | OK |
+| `pydantic-ai` | 1,059,099 | 1,493,176 | 1,340,821 | **−10.2%** | +26.6% | OK |
+| `scikit-learn` | 2,420,134 | — | 2,173,281 | — | **−10.2%** | OK |
+| `scipy` | 4,962,932 | — | 4,723,860 | — | **−4.8%** | OK |
+| `pingouin` | 190,532 | — | 138,148 | — | **−27.5%** | OK |
 
 ---
 
 ## Trust Boundaries
 
-- **`[OBSERVED]`:** File paths, line spans, signatures, static imports, import cycles, subsystem dependencies/cycles, and swallowed exception handlers.
+- **`[OBSERVED]`:** File paths, symbols, signatures, static imports, import cycles, subsystem dependencies/cycles, and swallowed exception handlers.
 - **`[STATIC]`:** `SyntaxError`s, local AST pre-flags (mutable defaults, late-binding loop closures, blocking calls in `async def`), and Ruff / type-checker findings. (Call-site arity flags depend on static call resolution and are marked `[heuristic resolution]`.)
 - **`[HEURISTIC]`:** Reference counts, callers, call graph, pattern-matched `# Boundaries & Sinks`, `# Source-to-Sink Paths`, hotspot scores, overrides, unread parameters, root reachability ("not reached" is not dead code), and Vulture unused candidates. Dynamic imports, lazy exports, and runtime plugin registries may not appear statically.
 

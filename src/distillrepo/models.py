@@ -124,6 +124,7 @@ class FileInfo:
     importance_score: float = 0.0
     inclusion_mode: str = "full"
     estimated_tokens: int = 0
+    rendered_tokens: int | None = None
     parse_error: str | None = None
     referenced_names: set[str] = field(default_factory=set)
     class_spans: dict[str, tuple[int, int]] = field(default_factory=dict)
@@ -184,6 +185,7 @@ class Config:
     analysis_kind: str = "application"
     use_ruff: bool = True
     use_pyright: bool = True
+    compact: bool = True
 
 
 @dataclass(slots=True)

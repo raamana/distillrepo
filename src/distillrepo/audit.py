@@ -16,7 +16,7 @@ _SECRET_FILENAMES = frozenset({".env", "id_dsa", "id_ecdsa", "id_ed25519", "id_r
 _SECRET_SUFFIXES = frozenset({".key", ".p12", ".pem", ".pfx"})
 _SAFE_ENV_SUFFIXES = (".example", ".sample", ".template")
 
-_MAP_ENTRY_RE = re.compile(r"^- (?P<path>.+?):(?P<symbol>[^\s]+) L(?P<start>\d+)-(?P<end>\d+)(?:\s|$)")
+_MAP_ENTRY_RE = re.compile(r"^- (?P<path>.+?):(?P<symbol>[^\s]+)(?:\s|$)")
 _PREFLAG_ENTRY_RE = re.compile(r"^- (?P<path>.+?):(?P<symbol>[^\s]+) L(?P<line>\d+): (?P<msg>.+)$")
 _DISTILL_INLINE_RE = re.compile(r"^\s*# \[distill\] ")
 _BLOCK_BOUNDARY_PREFIXES = (
@@ -55,6 +55,7 @@ def audit_bundle(
         return AuditReport(mode="unknown", files_checked=0, symbols_checked=0, issues=issues)
 
     mode = _extract_bundle_mode(lines)
+    compact = _is_compact_bundle(lines)
     _check_section_uniqueness(lines, issues)
 
     file_blocks = _parse_python_file_blocks(lines)
@@ -74,10 +75,10 @@ def audit_bundle(
                 f"# Repo Map ({len(repo_map)} entries) and # Midpoint ({len(midpoint_map)} entries) disagree."
             )
 
-    ast_cache: dict[str, dict[str, set[tuple[int, int]]]] = {}
+    ast_cache: dict[str, set[str]] = {}
     symbols_checked = _verify_map_against_disk(repo_map, resolved_root, ast_cache, issues)
     reported_syntax_errors = _verify_pre_flags(lines, resolved_root, issues)
-    _verify_file_blocks(file_blocks, resolved_root, reported_syntax_errors, issues)
+    _verify_file_blocks(file_blocks, resolved_root, reported_syntax_errors, issues, compact=compact)
     _verify_import_symmetry(file_blocks, issues)
 
     return AuditReport(
@@ -94,6 +95,13 @@ def _extract_bundle_mode(lines: list[str]) -> str:
         if match:
             return match.group(1)
     return "unknown"
+
+
+def _is_compact_bundle(lines: list[str]) -> bool:
+    for line in lines[:15]:
+        if line.startswith("# Source fidelity: "):
+            return "compact" in line[len("# Source fidelity: ") :].lower()
+    return False
 
 
 def _check_section_uniqueness(lines: list[str], issues: list[str]) -> None:
@@ -123,8 +131,8 @@ def _check_midpoint_placement(lines: list[str], num_file_blocks: int, issues: li
         issues.append("# Midpoint is not placed strictly between the first and last file blocks.")
 
 
-def _extract_map_section(lines: list[str], header: str) -> set[tuple[str, str, int, int]]:
-    entries: set[tuple[str, str, int, int]] = set()
+def _extract_map_section(lines: list[str], header: str) -> set[tuple[str, str]]:
+    entries: set[tuple[str, str]] = set()
     try:
         start = lines.index(header) + 1
     except ValueError:
@@ -140,45 +148,39 @@ def _extract_map_section(lines: list[str], header: str) -> set[tuple[str, str, i
             continue
         match = _MAP_ENTRY_RE.match(line)
         if match:
-            entries.add((match.group("path"), match.group("symbol"), int(match.group("start")), int(match.group("end"))))
+            entries.add((match.group("path"), match.group("symbol")))
     return entries
 
 
 def _verify_map_against_disk(
-    entries: set[tuple[str, str, int, int]],
+    entries: set[tuple[str, str]],
     repo_root: Path,
-    ast_cache: dict[str, dict[str, set[tuple[int, int]]]],
+    ast_cache: dict[str, set[str]],
     issues: list[str],
 ) -> int:
     checked = 0
-    for rel_path, symbol, start, end in sorted(entries):
+    for rel_path, symbol in sorted(entries):
         checked += 1
         disk_symbols = ast_cache.get(rel_path)
         if disk_symbols is None:
             file_path = (repo_root / rel_path).resolve()
             if not _is_safe_path(file_path, repo_root):
                 issues.append(f"Repo Map path outside root or missing: {rel_path}")
-                ast_cache[rel_path] = {}
+                ast_cache[rel_path] = set()
                 continue
             disk_symbols = _extract_disk_symbols(file_path)
             ast_cache[rel_path] = disk_symbols
-        expected_spans = disk_symbols.get(symbol)
-        if not expected_spans:
-            issues.append(f"Repo Map symbol not found on disk: {rel_path}:{symbol} L{start}-{end}")
-        elif (start, end) not in expected_spans:
-            rendered_spans = ", ".join(f"L{s}-{e}" for s, e in sorted(expected_spans))
-            issues.append(
-                f"Repo Map span mismatch for {rel_path}:{symbol}: bundle L{start}-{end} vs disk {rendered_spans}"
-            )
+        if symbol not in disk_symbols:
+            issues.append(f"Repo Map symbol not found on disk: {rel_path}:{symbol}")
     return checked
 
 
-def _extract_disk_symbols(path: Path) -> dict[str, set[tuple[int, int]]]:
+def _extract_disk_symbols(path: Path) -> set[str]:
     source = _read_disk_text(path)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
         tree = ast.parse(source, filename=str(path))
-    spans: dict[str, set[tuple[int, int]]] = {}
+    symbols: set[str] = set()
 
     class _Visitor(ast.NodeVisitor):
         def __init__(self) -> None:
@@ -186,7 +188,7 @@ def _extract_disk_symbols(path: Path) -> dict[str, set[tuple[int, int]]]:
 
         def visit_ClassDef(self, node: ast.ClassDef) -> None:
             qname = ".".join([*self.stack, node.name])
-            spans.setdefault(qname, set()).add((node.lineno, getattr(node, "end_lineno", None) or node.lineno))
+            symbols.add(qname)
             self.stack.append(node.name)
             self._visit_body(node.body)
             self.stack.pop()
@@ -207,10 +209,10 @@ def _extract_disk_symbols(path: Path) -> dict[str, set[tuple[int, int]]]:
 
         def _record(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
             qname = ".".join([*self.stack, node.name])
-            spans.setdefault(qname, set()).add((node.lineno, getattr(node, "end_lineno", None) or node.lineno))
+            symbols.add(qname)
 
     _Visitor().visit(tree)
-    return spans
+    return symbols
 
 
 @dataclass(slots=True)
@@ -325,6 +327,8 @@ def _verify_file_blocks(
     repo_root: Path,
     reported_syntax_errors: set[str],
     issues: list[str],
+    *,
+    compact: bool = False,
 ) -> None:
     for block in blocks:
         if not block.module_path:
@@ -339,16 +343,20 @@ def _verify_file_blocks(
             issues.append(f"Bundled file missing or outside repo root: {block.relative_path}")
             continue
         disk_source = _read_disk_text(disk_path)
+        disk_tree: ast.AST | None = None
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
-                ast.parse(disk_source, filename=str(disk_path))
+                disk_tree = ast.parse(disk_source, filename=str(disk_path))
         except SyntaxError:
             if block.relative_path not in reported_syntax_errors:
                 issues.append(f"SyntaxError in {block.relative_path} was not surfaced in # Static Pre-Flags.")
         if block.mode != "full":
             continue
         actual = [line for line in block.body_lines if not _DISTILL_INLINE_RE.match(line)]
+        if compact and disk_tree is not None:
+            _verify_ast_equivalence(disk_tree, actual, block.relative_path, issues)
+            continue
         expected = disk_source.splitlines()
         while actual and actual[-1] == "":
             actual.pop()
@@ -359,6 +367,149 @@ def _verify_file_blocks(
                 f"Source mismatch in full mode for {block.relative_path}: "
                 f"{len(actual)} lines in bundle vs {len(expected)} lines on disk."
             )
+
+
+def _verify_ast_equivalence(
+    disk_tree: ast.AST,
+    actual_lines: list[str],
+    rel_path: str,
+    issues: list[str],
+) -> None:
+    bundle_source = "\n".join(actual_lines)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            bundle_tree = ast.parse(bundle_source, filename=rel_path)
+    except SyntaxError as exc:
+        issues.append(f"SyntaxError in compacted bundle for {rel_path}: {exc.msg}")
+        return
+    if not _ast_nodes_equivalent(disk_tree, bundle_tree):
+        issues.append(f"AST mismatch in compact full mode for {rel_path}: bundled code is not equivalent to disk.")
+
+
+def _starts_with_docstring(body: list[ast.stmt]) -> bool:
+    if not body:
+        return False
+    first = body[0]
+    return isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and type(first.value.value) is str
+
+
+def _bodies_equivalent(disk_body: list[ast.stmt], bundle_body: list[ast.stmt], *, is_module: bool) -> bool:
+    disk_has_doc = _starts_with_docstring(disk_body)
+    bundle_has_doc = _starts_with_docstring(bundle_body)
+    if bundle_has_doc and not disk_has_doc:
+        return False
+    disk_stmts = disk_body[1:] if disk_has_doc else disk_body
+    bundle_stmts = bundle_body[1:] if bundle_has_doc else bundle_body
+    if not is_module and disk_has_doc and not disk_stmts:
+        if not bundle_stmts:
+            return True
+        if len(bundle_stmts) == 1 and isinstance(bundle_stmts[0], ast.Pass):
+            return True
+        return False
+    if len(disk_stmts) != len(bundle_stmts):
+        return False
+    return all(_ast_nodes_equivalent(d, b) for d, b in zip(disk_stmts, bundle_stmts))
+
+
+def _is_pure_constant_ast(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)) and isinstance(node.operand, ast.Constant):
+        return True
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_is_pure_constant_ast(elt) for elt in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(
+            key is not None and _is_pure_constant_ast(key) and _is_pure_constant_ast(val)
+            for key, val in zip(node.keys, node.values)
+        )
+    return False
+
+
+def _folded_dict_equivalent(disk_node: ast.Dict, bundle_node: ast.Dict) -> bool:
+    if len(bundle_node.keys) != 4:
+        return False
+    sentinel_key = bundle_node.keys[2]
+    sentinel_val = bundle_node.values[2]
+    if not (
+        isinstance(sentinel_key, ast.Constant)
+        and type(sentinel_key.value) is str
+        and sentinel_key.value == "__distill_omitted__"
+        and isinstance(sentinel_val, ast.Constant)
+        and type(sentinel_val.value) is int
+        and sentinel_val.value > 0
+    ):
+        return False
+    if len(disk_node.keys) != 3 + sentinel_val.value:
+        return False
+    if not _is_pure_constant_ast(disk_node):
+        return False
+    for d_idx, b_idx in ((0, 0), (1, 1), (-1, 3)):
+        if not _ast_values_equivalent(disk_node.keys[d_idx], bundle_node.keys[b_idx]):
+            return False
+        if not _ast_values_equivalent(disk_node.values[d_idx], bundle_node.values[b_idx]):
+            return False
+    return True
+
+
+def _folded_seq_equivalent(
+    disk_node: ast.List | ast.Tuple | ast.Set,
+    bundle_node: ast.List | ast.Tuple | ast.Set,
+) -> bool:
+    if len(bundle_node.elts) != 4:
+        return False
+    sentinel = bundle_node.elts[2]
+    if not (
+        isinstance(sentinel, ast.Constant)
+        and type(sentinel.value) is str
+        and sentinel.value.startswith("__distill_omitted__:")
+    ):
+        return False
+    suffix = sentinel.value.split(":", 1)[1]
+    if not suffix.isdigit():
+        return False
+    omitted = int(suffix)
+    if omitted <= 0 or len(disk_node.elts) != 3 + omitted:
+        return False
+    if not _is_pure_constant_ast(disk_node):
+        return False
+    for d_idx, b_idx in ((0, 0), (1, 1), (-1, 3)):
+        if not _ast_nodes_equivalent(disk_node.elts[d_idx], bundle_node.elts[b_idx]):
+            return False
+    return True
+
+
+def _ast_nodes_equivalent(disk_node: ast.AST, bundle_node: ast.AST) -> bool:
+    if type(disk_node) is not type(bundle_node):
+        return False
+    if isinstance(disk_node, ast.Dict) and isinstance(bundle_node, ast.Dict):
+        if _folded_dict_equivalent(disk_node, bundle_node):
+            return True
+    elif isinstance(disk_node, (ast.List, ast.Tuple, ast.Set)) and isinstance(bundle_node, (ast.List, ast.Tuple, ast.Set)):
+        if _folded_seq_equivalent(disk_node, bundle_node):
+            return True
+    has_doc_body = isinstance(disk_node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+    for field_name in disk_node._fields:
+        d_val = getattr(disk_node, field_name)
+        b_val = getattr(bundle_node, field_name)
+        if has_doc_body and field_name == "body":
+            if not _bodies_equivalent(d_val, b_val, is_module=isinstance(disk_node, ast.Module)):
+                return False
+            continue
+        if not _ast_values_equivalent(d_val, b_val):
+            return False
+    return True
+
+
+def _ast_values_equivalent(disk_val: object, bundle_val: object) -> bool:
+    if isinstance(disk_val, ast.AST) and isinstance(bundle_val, ast.AST):
+        return _ast_nodes_equivalent(disk_val, bundle_val)
+    if isinstance(disk_val, list) and isinstance(bundle_val, list):
+        return len(disk_val) == len(bundle_val) and all(
+            _ast_values_equivalent(d, b) for d, b in zip(disk_val, bundle_val)
+        )
+    return type(disk_val) is type(bundle_val) and disk_val == bundle_val
 
 
 def _verify_import_symmetry(blocks: list[_ParsedFileBlock], issues: list[str]) -> None:

@@ -157,7 +157,7 @@ class ReviewLayoutTests(unittest.TestCase):
         bundle = render_bundle(analyze(cfg))
         self.assertIn("    # [distill] pkg.cli:Service.long_method", bundle)
         self.assertIn(
-            "    # [distill] pkg.cli:Service.long_method L9-52 | unread: token unread on the if at L10; user unread on the elif at L12\n    @decorator\n    def long_method",
+            "    # [distill] pkg.cli:Service.long_method | unread: token unread on the if at L10; user unread on the elif at L12\n    @decorator\n    def long_method",
             bundle,
         )
         self.assertIn("    # [distill] end Service.long_method:", bundle)
@@ -312,13 +312,21 @@ class ReviewLayoutTests(unittest.TestCase):
         full.max_files = 1
         full.call_graph_depth = 1
         bundle = render_bundle(analyze(full))
-        self.assertIn("# ===== FILE: spaced.py", bundle)
-        self.assertIn("def kept():    ", bundle)
-        self.assertIn("return 1\t\n\n\n\n\ndef next():", bundle)
+        # Default compact full mode drops boilerplate comments and excess blank lines,
+        # while keeping every executable statement and ignoring size caps.
+        self.assertNotIn("# ===== FILE: spaced.py", bundle)
+        self.assertIn("def kept():", bundle)
+        self.assertIn("def next():", bundle)
         self.assertIn("# FILE: spaced.py", bundle)
         self.assertIn("# FILE: chain.py", bundle)
         self.assertIn("# FILE: cli.py", bundle)
         self.assertIn("pkg.chain:f", bundle)
+        # Verbatim mode keeps every raw character, comment, and blank line verbatim.
+        full.compact = False
+        verbatim_bundle = render_bundle(analyze(full))
+        self.assertIn("# ===== FILE: spaced.py", verbatim_bundle)
+        self.assertIn("def kept():    ", verbatim_bundle)
+        self.assertIn("return 1\t\n\n\n\n\ndef next():", verbatim_bundle)
         arch = _config(self.root / "kept", "architecture")
         arch.call_graph_depth = 4
         arch_bundle = render_bundle(analyze(arch))

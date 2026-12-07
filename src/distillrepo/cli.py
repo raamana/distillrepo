@@ -61,9 +61,14 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["full", "architecture"],
         help=(
             "Bundle mode (default: full). "
-            "full=every source line verbatim plus static-analysis maps, pre-flags, boundaries, and lost-in-the-middle anchors; "
+            "full=AST-equivalent compacted source (pass --verbatim for raw source) plus static-analysis maps, pre-flags, boundaries, and lost-in-the-middle anchors; "
             "architecture=structure-only map (signatures, docstrings, graphs, boundaries, and pre-flags; zero function bodies)."
         ),
+    )
+    parser.add_argument(
+        "--verbatim",
+        action="store_true",
+        help="Keep Python source verbatim in full mode (disable default AST-preserving docstring, boilerplate comment, and giant constant-table compaction).",
     )
     parser.add_argument(
         "--call-graph-depth",
@@ -265,6 +270,7 @@ def main() -> int:
             analysis_kind=analysis_kind,
             use_ruff=not args.no_ruff,
             use_pyright=not args.no_typecheck,
+            compact=not args.verbatim,
         )
         outputs = write_outputs(config)
     except ValueError as exc:
@@ -712,10 +718,18 @@ def _print_token_breakdown(result: AnalysisResult, top_n: int = 5) -> None:
                 print(f"Token skew: {'; '.join(skew_notes)}")
 
     if result.config.review_mode == "full" and result.bundle_tokens > 0:
-        py_tokens = sum(fi.estimated_tokens for fi in result.files.values())
+        raw_py_tokens = sum(fi.estimated_tokens for fi in result.files.values())
+        py_tokens = sum(
+            fi.rendered_tokens if fi.rendered_tokens is not None else fi.estimated_tokens
+            for fi in result.files.values()
+        )
         sup_tokens = sum(sf.estimated_tokens for sf in result.supplemental_files)
         wrapper_tokens = max(0, result.bundle_tokens - py_tokens - sup_tokens)
-        comp_rows = [(f"Python source ({len(result.files)} files)", py_tokens)]
+        if result.config.compact and py_tokens < raw_py_tokens:
+            py_label = f"Python source (compacted from {raw_py_tokens:,}, {len(result.files)} files)"
+        else:
+            py_label = f"Python source ({len(result.files)} files)"
+        comp_rows = [(py_label, py_tokens)]
         if sup_tokens:
             comp_rows.append((f"Supplemental ({len(result.supplemental_files)} files)", sup_tokens))
         comp_rows.append(("Analysis & navigation wrapper", wrapper_tokens))

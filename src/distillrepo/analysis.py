@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import io
+import re
 import tokenize
 import warnings
 from pathlib import Path
@@ -278,6 +280,343 @@ def normalize_source_whitespace(lines: list[str], max_blank_run: int = 2) -> str
     return "\n".join(normalized) + ("\n" if normalized else "")
 
 
+_KEEP_COMMENT_RE = re.compile(
+    r"(?i)(type:\s*ignore|noqa|pragma:\s*no\s*cover|pylint:|pyright:|ruff:|fmt:|mypy:"
+    r"|\b(?:TODO|FIXME|HACK|XXX|BUG|WARNING|INVARIANT|SAFETY)\b)"
+)
+_CODING_COOKIE_RE = re.compile(r"coding[:=]\s*[-\w.]+")
+_SENTENCE_RE = re.compile(r"^(.+?[.!?])(?:\s|$)")
+_BIG_TABLE_MIN_ITEMS = 40
+_BIG_TABLE_MIN_CHARS = 1000
+
+
+def compact_python_source(source: str) -> tuple[list[str], dict[int, int]]:
+    """Return AST-equivalent compacted Python lines and an orig_lineno -> new_index map.
+
+    Compaction preserves 100% of executable statements while:
+    - collapsing multi-line docstrings to their first complete sentence (or dropping if none)
+    - stripping boilerplate/license comments while keeping directives (type: ignore, noqa, TODO, FIXME, ...)
+    - folding giant pure-constant data literals (>=40 entries, >=1KB) with an explicit omitted-count sentinel
+    - collapsing excess blank lines outside multi-line string literals
+    """
+    source = source.replace("\r\n", "\n").replace("\r", "\n")
+    raw_lines = source.splitlines()
+    identity_map = {lineno: lineno - 1 for lineno in range(1, len(raw_lines) + 1)}
+    if not source.strip():
+        return raw_lines or [""], identity_map
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source)
+    except SyntaxError:
+        return raw_lines or [""], identity_map
+
+    lines_with_ends = source.splitlines(keepends=True)
+    line_starts: list[int] = [0]
+    for line in lines_with_ends:
+        line_starts.append(line_starts[-1] + len(line))
+
+    def ast_pos(lineno: int, byte_col: int) -> int:
+        line = lines_with_ends[lineno - 1]
+        char_col = len(line.encode("utf-8")[:byte_col].decode("utf-8", errors="ignore"))
+        return line_starts[lineno - 1] + char_col
+
+    def tok_pos(lineno: int, char_col: int) -> int:
+        return line_starts[lineno - 1] + char_col
+
+    edits: list[tuple[int, int, str]] = []
+    _collect_docstring_edits(tree, source, lines_with_ends, line_starts, ast_pos, edits)
+    _collect_big_table_edits(tree, source, lines_with_ends, ast_pos, edits)
+    _collect_comment_edits(source, line_starts, tok_pos, edits)
+
+    # Sort by start ascending, longer spans first; drop any edit nested inside an earlier edit
+    edits.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    non_overlapping: list[tuple[int, int, str]] = []
+    last_end = -1
+    for start, end, repl in edits:
+        if start < last_end:
+            continue
+        non_overlapping.append((start, end, repl))
+        last_end = end
+
+    # Apply edits forward while tracking original line numbers
+    chunks: list[tuple[int, str]] = []
+    cursor = 0
+    orig_line = 1
+    for start, end, repl in non_overlapping:
+        if start > cursor:
+            seg = source[cursor:start]
+            chunks.append((orig_line, seg))
+            orig_line += seg.count("\n")
+        if repl:
+            chunks.append((orig_line, repl))
+        orig_line += source[start:end].count("\n")
+        cursor = end
+    if cursor < len(source):
+        chunks.append((orig_line, source[cursor:]))
+
+    # Split rebuilt text into (orig_lineno, line_text) pairs
+    rebuilt_lines: list[tuple[int, str]] = []
+    cur_text = ""
+    cur_orig = 1
+    for chunk_orig, text in chunks:
+        if not cur_text:
+            cur_orig = chunk_orig
+        parts = text.split("\n")
+        cur_text += parts[0]
+        if len(parts) > 1:
+            rebuilt_lines.append((cur_orig, cur_text))
+            line_cursor = chunk_orig + 1
+            for mid in parts[1:-1]:
+                rebuilt_lines.append((line_cursor, mid))
+                line_cursor += 1
+            cur_text = parts[-1]
+            cur_orig = line_cursor
+    if cur_text:
+        rebuilt_lines.append((cur_orig, cur_text))
+
+    rebuilt_text = "\n".join(text for _, text in rebuilt_lines)
+    string_lines = _multiline_string_lines(rebuilt_text)
+
+    final_lines: list[str] = []
+    line_map: dict[int, int] = {}
+    blank_run = 0
+    for idx, (orig_no, text) in enumerate(rebuilt_lines, start=1):
+        in_str = idx in string_lines
+        if in_str:
+            blank_run = 0
+            line_map.setdefault(orig_no, len(final_lines))
+            final_lines.append(text)
+            continue
+        stripped = text.rstrip()
+        if not stripped:
+            blank_run += 1
+            if blank_run <= 1 and final_lines:
+                final_lines.append("")
+            continue
+        blank_run = 0
+        line_map.setdefault(orig_no, len(final_lines))
+        final_lines.append(stripped)
+    while final_lines and not final_lines[-1]:
+        final_lines.pop()
+    if not final_lines:
+        return [""], {}
+
+    # Fail-safe syntax verification before returning compacted output
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            ast.parse("\n".join(final_lines))
+    except SyntaxError:
+        return raw_lines or [""], identity_map
+    return final_lines, line_map
+
+
+def _first_complete_sentence(doc: str) -> str | None:
+    para_lines: list[str] = []
+    for raw in doc.strip().splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            if para_lines:
+                break
+            continue
+        para_lines.append(stripped)
+    if not para_lines:
+        return None
+    paragraph = " ".join(" ".join(para_lines).split())
+    match = _SENTENCE_RE.match(paragraph)
+    if not match:
+        return None
+    sentence = match.group(1).strip()
+    if len(sentence) < 4 or len(sentence) > 140 or sentence.endswith("..."):
+        return None
+    return sentence
+
+
+def _format_docstring_literal(text: str) -> str:
+    if '"""' not in text and "\\" not in text and not text.endswith('"') and "\n" not in text:
+        return f'"""{text}"""'
+    return repr(text)
+
+
+def _collect_docstring_edits(
+    tree: ast.AST,
+    source: str,
+    lines_with_ends: list[str],
+    line_starts: list[int],
+    ast_pos,
+    edits: list[tuple[int, int, str]],
+) -> None:
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not node.body:
+            continue
+        first = node.body[0]
+        if not (isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str)):
+            continue
+        if first.end_lineno is None or first.end_col_offset is None:
+            continue
+        doc_value = first.value.value
+        # Keep already-concise single-line docstrings untouched
+        if first.lineno == first.end_lineno and len(doc_value.strip()) <= 140 and "\n" not in doc_value:
+            continue
+        # Don't touch inline single-line definitions like `def f(): """doc"""`
+        if not isinstance(node, ast.Module) and first.lineno == node.lineno:
+            continue
+        start = ast_pos(first.lineno, first.col_offset)
+        end = ast_pos(first.end_lineno, first.end_col_offset)
+        summary = _first_complete_sentence(doc_value)
+        if summary is not None:
+            edits.append((start, end, _format_docstring_literal(summary)))
+            continue
+        # Drop docstring cleanly if no complete 1-line sentence
+        if len(node.body) == 1 and not isinstance(node, ast.Module):
+            edits.append((start, end, "pass"))
+            continue
+        # Never delete body[0] if body[1] is also a string literal, which would promote body[1] to __doc__
+        if (
+            len(node.body) >= 2
+            and isinstance(node.body[1], ast.Expr)
+            and isinstance(node.body[1].value, ast.Constant)
+            and isinstance(node.body[1].value.value, str)
+        ):
+            continue
+        # Only remove full line span when nothing else shares the start/end lines
+        prefix = source[line_starts[first.lineno - 1] : start]
+        line_end = line_starts[first.end_lineno]
+        suffix = source[end:line_end]
+        if not prefix.strip() and not suffix.strip():
+            edits.append((line_starts[first.lineno - 1], line_end, ""))
+
+
+def _is_pure_constant_literal(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)) and isinstance(node.operand, ast.Constant):
+        return True
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_is_pure_constant_literal(elt) for elt in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(
+            key is not None and _is_pure_constant_literal(key) and _is_pure_constant_literal(val)
+            for key, val in zip(node.keys, node.values)
+        )
+    return False
+
+
+def _collect_big_table_edits(
+    node: ast.AST,
+    source: str,
+    lines_with_ends: list[str],
+    ast_pos,
+    edits: list[tuple[int, int, str]],
+) -> None:
+    if isinstance(node, (ast.Dict, ast.List, ast.Tuple, ast.Set)):
+        n_items = len(node.keys) if isinstance(node, ast.Dict) else len(node.elts)
+        if n_items >= _BIG_TABLE_MIN_ITEMS and node.end_lineno is not None and node.end_col_offset is not None:
+            start = ast_pos(node.lineno, node.col_offset)
+            end = ast_pos(node.end_lineno, node.end_col_offset)
+            if (end - start) >= _BIG_TABLE_MIN_CHARS and _is_pure_constant_literal(node):
+                repl = _render_folded_container(node, source, lines_with_ends, ast_pos)
+                if repl is not None:
+                    edits.append((start, end, repl))
+                    return
+    for child in ast.iter_child_nodes(node):
+        _collect_big_table_edits(child, source, lines_with_ends, ast_pos, edits)
+
+
+def _render_folded_container(
+    node: ast.Dict | ast.List | ast.Tuple | ast.Set,
+    source: str,
+    lines_with_ends: list[str],
+    ast_pos,
+) -> str | None:
+    line = lines_with_ends[node.lineno - 1]
+    indent = line[: len(line) - len(line.lstrip(" \t"))]
+    inner = indent + "    "
+
+    def seg(child: ast.AST) -> str:
+        assert child.end_lineno is not None and child.end_col_offset is not None
+        return source[ast_pos(child.lineno, child.col_offset) : ast_pos(child.end_lineno, child.end_col_offset)]
+
+    if isinstance(node, ast.Dict):
+        omitted = len(node.keys) - 3
+        pairs = [
+            (node.keys[0], node.values[0]),
+            (node.keys[1], node.values[1]),
+            (node.keys[-1], node.values[-1]),
+        ]
+        if any(k is None for k, _ in pairs):
+            return None
+        e0 = f"{seg(pairs[0][0])}: {seg(pairs[0][1])}"
+        e1 = f"{seg(pairs[1][0])}: {seg(pairs[1][1])}"
+        e_last = f"{seg(pairs[2][0])}: {seg(pairs[2][1])}"
+        return f"{{\n{inner}{e0},\n{inner}{e1},\n{inner}\"__distill_omitted__\": {omitted},\n{inner}{e_last},\n{indent}}}"
+
+    omitted = len(node.elts) - 3
+    e0, e1, e_last = seg(node.elts[0]), seg(node.elts[1]), seg(node.elts[-1])
+    open_ch, close_ch = ("[", "]") if isinstance(node, ast.List) else ("(", ")") if isinstance(node, ast.Tuple) else ("{", "}")
+    return f"{open_ch}\n{inner}{e0},\n{inner}{e1},\n{inner}\"__distill_omitted__:{omitted}\",\n{inner}{e_last},\n{indent}{close_ch}"
+
+
+def _collect_comment_edits(
+    source: str,
+    line_starts: list[int],
+    tok_pos,
+    edits: list[tuple[int, int, str]],
+) -> None:
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, IndentationError):
+        return
+    for tok in tokens:
+        if tok.type != tokenize.COMMENT:
+            continue
+        lineno = tok.start[0]
+        if lineno == 1 and tok.string.startswith("#!"):
+            continue
+        if lineno <= 2 and _CODING_COOKIE_RE.search(tok.string):
+            continue
+        if _KEEP_COMMENT_RE.search(tok.string):
+            continue
+        start = tok_pos(tok.start[0], tok.start[1])
+        end = tok_pos(tok.end[0], tok.end[1])
+        line_start = line_starts[lineno - 1]
+        while start > line_start and source[start - 1] in " \t":
+            start -= 1
+        if start == line_start:
+            # Comment-only line: remove through end of line
+            if end < len(source) and source[end] == "\r":
+                end += 1
+            if end < len(source) and source[end] == "\n":
+                end += 1
+        edits.append((start, end, ""))
+
+
+def _multiline_string_lines(text: str) -> set[int]:
+    covered: set[int] = set()
+    fstring_start = getattr(tokenize, "FSTRING_START", None)
+    fstring_end = getattr(tokenize, "FSTRING_END", None)
+    fstring_depth = 0
+    fstring_begin_line = 0
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.STRING and tok.start[0] != tok.end[0]:
+                covered.update(range(tok.start[0], tok.end[0] + 1))
+            elif fstring_start is not None and tok.type == fstring_start:
+                if fstring_depth == 0:
+                    fstring_begin_line = tok.start[0]
+                fstring_depth += 1
+            elif fstring_end is not None and tok.type == fstring_end and fstring_depth > 0:
+                fstring_depth -= 1
+                if fstring_depth == 0 and tok.end[0] != fstring_begin_line:
+                    covered.update(range(fstring_begin_line, tok.end[0] + 1))
+    except (tokenize.TokenError, IndentationError):
+        pass
+    return covered
+
+
 def count_sloc(source: str) -> int:
     total = 0
     for line in source.splitlines():
@@ -461,8 +800,7 @@ def assign_override_notes(files: dict[str, FileInfo]) -> None:
                     for function in file_info.functions.values():
                         if function.class_name != qualified or function.name not in method_spans:
                             continue
-                        m_start, m_end = method_spans[function.name]
-                        note = f"{owner_module}:{owner_qualified}.{function.name} L{m_start}-{m_end}"
+                        note = f"{owner_module}:{owner_qualified}.{function.name}"
                         if note not in function.overrides:
                             function.overrides.append(note)
 
