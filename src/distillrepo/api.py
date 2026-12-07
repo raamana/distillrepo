@@ -3,11 +3,23 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from .analysis import analyze_files, module_path_for_config
+from .analysis import analyze_files, assign_arity_flags, module_path_for_config
 from .discovery import discover_python_files
-from .enrich import apply_pyright, apply_radon_metrics, apply_ruff, detect_unused_candidates
-from .graphs import build_import_graph, compute_reachability, detect_cycles, order_modules, render_call_graph, render_import_forest, render_import_tree
-from .ir import write_ir_bundle
+from .enrich import apply_radon_metrics, apply_ruff, apply_typecheck, detect_unused_candidates
+from .graphs import (
+    build_import_graph,
+    compute_reachability,
+    detect_cycles,
+    infer_entry_functions,
+    order_modules,
+    render_call_forest,
+    render_call_graph,
+    render_import_forest,
+    render_import_tree,
+    render_source_to_sink_paths,
+    render_subsystem_dependencies,
+    resolve_entry_function,
+)
 from .models import AnalysisResult, Config, FileInfo, SupplementalFile, WriteOutputs
 from .pack import discover_selected_files
 from .ranking import assign_inclusion_modes, collect_hotspots, generate_observations, score_files
@@ -28,6 +40,8 @@ def analyze(config: Config) -> AnalysisResult:
     scores, importance ranking, unused-code candidates, and source inclusion
     choices for the derived review bundle.
     """
+    if config.review_mode not in {"full", "architecture"}:
+        raise ValueError(f"Unsupported review mode: {config.review_mode} (choose 'full' or 'architecture')")
     supplemental_files: list[SupplementalFile] = []
     supplemental_skipped: list[str] = []
     source_selection = "python discovery"
@@ -61,16 +75,13 @@ def analyze(config: Config) -> AnalysisResult:
     if config.entry_point_function:
         if not entry_module:
             raise ValueError("An entry module is required when specifying an entry function.")
-        entry_file = files[entry_module]
-        if not any(
-            function.qualified_name == config.entry_point_function or function.name == config.entry_point_function
-            for function in entry_file.functions.values()
-        ):
+        if resolve_entry_function(files, entry_module, config.entry_point_function) is None:
             raise ValueError(f"Entry function not found: {config.entry_point_function} in {config.entry_point_module}")
 
     warnings.extend(resolve_calls(files, config))
+    assign_arity_flags(files)
     warnings.extend(apply_ruff(files, config))
-    pyright_warnings, semantic_note = apply_pyright(files, config)
+    pyright_warnings, semantic_note = apply_typecheck(files, config)
     warnings.extend(pyright_warnings)
     import_graph = build_import_graph(files)
     cycles = detect_cycles(import_graph)
@@ -89,14 +100,20 @@ def analyze(config: Config) -> AnalysisResult:
         if config.analysis_kind == "application" and entry_module
         else render_import_forest(import_graph, files, root_modules)
     )
+    subsystem_dep_lines = render_subsystem_dependencies(files, import_graph, config.package_name)
+    source_to_sink_lines = render_source_to_sink_paths(files, entry_module, config.entry_point_function)
     call_depth = None if config.review_mode == "full" else config.call_graph_depth
-    call_graph_lines = (
-        render_call_graph(files, entry_module, config.entry_point_function, call_depth)
-        if config.entry_point_function
-        else ["- n/a (module-level entrypoint; no single function selected)"]
-    )
-    if selected_mode and not entry_module:
-        call_graph_lines = ["- n/a (selected-file analysis; no entry function requested; resolved calls are recorded in the IR)"]
+    if config.entry_point_function:
+        call_graph_lines = render_call_graph(files, entry_module, config.entry_point_function, call_depth)
+    elif config.analysis_kind == "application" and entry_module:
+        call_graph_lines = ["- n/a (module-level entrypoint; no single function selected)"]
+    else:
+        inferred_entries = infer_entry_functions(files)
+        call_graph_lines = (
+            render_call_forest(files, inferred_entries, call_depth)
+            if inferred_entries
+            else ["- n/a (no internal call edges found)"]
+        )
     return AnalysisResult(
         config=config,
         files=files,
@@ -120,40 +137,27 @@ def analyze(config: Config) -> AnalysisResult:
         source_selection=source_selection,
         supplemental_files=supplemental_files,
         supplemental_skipped=supplemental_skipped,
+        subsystem_dep_lines=subsystem_dep_lines,
+        source_to_sink_lines=source_to_sink_lines,
     )
 
 
 def bundle(config: Config) -> str:
-    """Render the single-file LLM review bundle from the canonical analysis IR.
-
-    This artifact is optimized for quick review, not as the source of truth.
-    The underlying IR remains the authoritative structured output for agents and
-    for auditing the tool's heuristic choices.
-    """
+    """Render the single-file LLM review bundle from static analysis."""
     return render_bundle(analyze(config))
 
 
 def write_outputs(config: Config) -> WriteOutputs:
-    """Write the default bundle and, optionally, the `.distillrepo/` IR.
-
-    The single-file bundle is a compressed, review-oriented view.
-    When enabled, the `.distillrepo/` directory contains the fuller machine-readable
-    representation, including pooled multi-root metadata and other analysis
-    artifacts that may be too verbose for direct LLM consumption.
-    """
+    """Analyze a repository and write the single-file LLM review bundle."""
     result = analyze(config)
     bundle_text = render_bundle(result)
     date_label = datetime.now().strftime("%b%d%Y")
     bundle_path = config.output_path or (config.package_root / f"distilled.{config.package_name}.{date_label}.{config.output_format}")
     bundle_path.parent.mkdir(parents=True, exist_ok=True)
     bundle_path.write_text(bundle_text, encoding="utf-8")
-    ir_dir = config.package_root / ".distillrepo" if config.write_ir else None
-    artifacts = write_ir_bundle(result, bundle_path, ir_dir) if ir_dir is not None else {}
     return {
         "result": result,
         "bundle_path": bundle_path,
-        "ir_dir": ir_dir,
-        "artifacts": artifacts,
     }
 
 

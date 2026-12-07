@@ -3,46 +3,21 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .analysis import LONG_FUNCTION_LINES, clean_source_with_map, estimate_tokens, module_path_for_config
+from .analysis import LONG_FUNCTION_LINES, estimate_tokens, module_path_for_config
+from .graphs import resolve_entry_function, subsystem_name
 from .models import AnalysisResult, FileInfo, FunctionInfo, SupplementalFile
 
 
 def render_bundle(result: AnalysisResult) -> str:
-    if result.config.review_mode == "plain_concat":
-        rendered = _render_plain_concat_bundle(result)
-        result.original_tokens = _original_tokens(result)
-        result.bundle_tokens = estimate_tokens(rendered)
-        return rendered
-    if result.config.review_mode in {"concat", "full"}:
+    callers = _callers_by_function(result)
+    if result.config.review_mode == "full":
         ordered_files = [result.files[module_path] for module_path in result.ordered_modules]
-        concat_body = result.config.review_mode == "concat"
-        callers = _callers_by_function(result)
     else:
-        callers = _callers_by_function(result)
         ordered_files = _apply_budgets(result, callers)
-        concat_body = False
-    rendered = _render_review_layout(result, ordered_files, concat_body, callers)
+    rendered = _render_review_layout(result, ordered_files, callers)
     result.original_tokens = _original_tokens(result)
     result.bundle_tokens = estimate_tokens(rendered)
     return rendered
-
-
-def _render_plain_concat_bundle(result: AnalysisResult) -> str:
-    ordered_files = [result.files[module_path] for module_path in result.ordered_modules]
-    chunks: list[str] = []
-    for file_info in ordered_files:
-        if file_info.inclusion_mode == "excluded":
-            continue
-        compact_source = "\n".join(_concat_source(file_info.cleaned_source)).strip()
-        if compact_source:
-            chunks.append(compact_source)
-    for file_info in result.supplemental_files:
-        compact_source = "\n".join(_concat_source(file_info.text)).strip()
-        if compact_source:
-            chunks.append(compact_source)
-    if not chunks:
-        return ""
-    return "\n".join(chunks).rstrip() + "\n"
 
 
 def _apply_budgets(
@@ -56,20 +31,16 @@ def _apply_budgets(
     for file_info in ordered:
         if file_info.inclusion_mode == "excluded":
             continue
-        candidate = _rich_file_block(
-            file_info, callers, concat_body=False, preserve_source=False, header_strip_pattern=result.config.header_strip_pattern
-        )
+        candidate = _rich_file_block(file_info, callers)
         body_text = "\n".join(candidate)
         current_tokens = estimate_tokens(body_text)
         current_lines = len(candidate)
         current_chars = len(body_text)
-        while file_info.inclusion_mode in {"full", "summary"} and _exceeds(
+        if file_info.inclusion_mode == "summary" and _exceeds(
             remaining_chars, current_chars, remaining_lines, current_lines, remaining_tokens, current_tokens, remaining_files
         ):
-            file_info.inclusion_mode = "summary" if file_info.inclusion_mode == "full" else "signature"
-            candidate = _rich_file_block(
-                file_info, callers, concat_body=False, preserve_source=False, header_strip_pattern=result.config.header_strip_pattern
-            )
+            file_info.inclusion_mode = "signature"
+            candidate = _rich_file_block(file_info, callers)
             body_text = "\n".join(candidate)
             current_tokens = estimate_tokens(body_text)
             current_lines = len(candidate)
@@ -136,19 +107,32 @@ def _cycle_lines(cycles: list[list[str]]) -> list[str]:
 def _render_review_layout(
     result: AnalysisResult,
     ordered_files: list[FileInfo],
-    concat_body: bool,
     callers: dict[tuple[str, str], list[str]] | None = None,
 ) -> str:
     callers = _callers_by_function(result) if callers is None else callers
     full_map_lines = _repo_map_lines(result)
     compact_map_lines = _compact_repo_map_lines(result)
-    source_blocks = _source_blocks(result, ordered_files, callers, concat_body, compact_map_lines)
+    source_blocks = _source_blocks(result, ordered_files, callers, compact_map_lines)
     lines: list[str] = []
     lines.extend(_layout_header(result))
     lines.append("")
     lines.extend(_start_here_lines(result))
+    pre_flags = _pre_flag_summary_lines(result)
+    if pre_flags:
+        lines.append("")
+        lines.extend(_section("Static Pre-Flags [OBSERVED]", pre_flags))
+    boundary_lines = _boundary_summary_lines(result)
+    if boundary_lines:
+        lines.append("")
+        lines.extend(_section("Boundaries & Sinks [OBSERVED]", boundary_lines))
+    if result.source_to_sink_lines:
+        lines.append("")
+        lines.extend(_section("Source-to-Sink Paths [OBSERVED]", result.source_to_sink_lines))
     lines.append("")
     lines.extend(_section("Repo Map", full_map_lines))
+    if result.subsystem_dep_lines:
+        lines.append("")
+        lines.extend(_section("Subsystem Dependencies [OBSERVED]", result.subsystem_dep_lines))
     lines.append("")
     lines.append("# Import Dependency Tree [OBSERVED]")
     lines.extend(result.import_tree_lines)
@@ -158,7 +142,7 @@ def _render_review_layout(
     lines.append("")
     lines.append("# Source")
     lines.extend(source_blocks)
-    if result.supplemental_files:
+    if result.supplemental_files and result.config.review_mode == "full":
         lines.append("# Supplemental Files")
         lines.append("# Non-Python text selected before analysis and bundled for review context.")
         for file_info in result.supplemental_files:
@@ -179,7 +163,7 @@ def _layout_header(result: AnalysisResult) -> list[str]:
         f" radon={'on' if result.config.use_radon else 'off'}"
         f" vulture={'on' if result.config.use_vulture else 'off'}"
         f" ruff={'on' if result.config.use_ruff else 'off'}"
-        f" pyright={'on' if result.config.use_pyright else 'off'}"
+        f" typecheck={'on' if result.config.use_pyright else 'off'}"
     )
     lines = [
         "# Distillrepo Review Bundle",
@@ -235,13 +219,7 @@ def _entry_function(result: AnalysisResult) -> FunctionInfo | None:
     if not result.config.entry_point_module or not result.config.entry_point_function:
         return None
     entry_module = module_path_for_config(Path(result.config.entry_point_module), result.config)
-    module = result.files.get(entry_module)
-    if module is None:
-        return None
-    for function in module.functions.values():
-        if function.qualified_name == result.config.entry_point_function or function.name == result.config.entry_point_function:
-            return function
-    return None
+    return resolve_entry_function(result.files, entry_module, result.config.entry_point_function)
 
 
 def _repo_map_lines(result: AnalysisResult) -> list[str]:
@@ -306,7 +284,6 @@ def _source_blocks(
     result: AnalysisResult,
     ordered_files: list[FileInfo],
     callers: dict[tuple[str, str], list[str]],
-    concat_body: bool,
     compact_map_lines: list[str],
 ) -> list[str]:
     grouped: list[tuple[str, list[FileInfo]]] = []
@@ -314,27 +291,15 @@ def _source_blocks(
     for file_info in ordered_files:
         if file_info.inclusion_mode == "excluded":
             continue
-        key = _subsystem(file_info, result.config.package_name)
+        key = subsystem_name(file_info, result.config.package_name)
         if key not in index:
             index[key] = []
             grouped.append((key, index[key]))
         index[key].append(file_info)
-    preserve_source = result.config.review_mode == "full"
     blocks: list[tuple[FileInfo, list[str]]] = []
     for _, files in grouped:
         for file_info in files:
-            blocks.append(
-                (
-                    file_info,
-                    _rich_file_block(
-                        file_info,
-                        callers,
-                        concat_body,
-                        preserve_source=preserve_source,
-                        header_strip_pattern=result.config.header_strip_pattern,
-                    ),
-                )
-            )
+            blocks.append((file_info, _rich_file_block(file_info, callers)))
     if not blocks:
         return ["# No files included."]
     return _insert_midpoint(result, blocks, compact_map_lines)
@@ -388,13 +353,13 @@ def _render_blocks_with_checkpoint(
     previous_subsystem = ""
     package_name = result.config.package_name
     for index, (file_info, block) in enumerate(blocks):
-        subsystem = _subsystem(file_info, package_name)
+        subsystem = subsystem_name(file_info, package_name)
         if subsystem != previous_subsystem:
             if lines:
                 lines.append("")
             following = ""
             for later, _ in blocks[index + 1 :]:
-                later_name = _subsystem(later, package_name)
+                later_name = subsystem_name(later, package_name)
                 if later_name != subsystem:
                     following = later_name
                     break
@@ -453,6 +418,18 @@ def _closing_lines(result: AnalysisResult, compact_map_lines: list[str]) -> list
     return lines
 
 
+def _pre_flag_summary_lines(result: AnalysisResult) -> list[str]:
+    lines: list[str] = []
+    for file_info in sorted(result.files.values(), key=lambda item: item.relative_path):
+        if file_info.parse_error:
+            lines.append(f"- {file_info.relative_path}:<module> L1: SyntaxError: {file_info.parse_error}")
+    for file_info in sorted(result.files.values(), key=lambda item: item.relative_path):
+        for function in sorted(file_info.functions.values(), key=lambda item: item.lineno):
+            for note in function.pre_flags:
+                lines.append(f"- {file_info.relative_path}:{function.qualified_name} {note}")
+    return lines
+
+
 def _review_notes() -> list[str]:
     return [
         "# Review Notes",
@@ -466,11 +443,8 @@ def _review_notes() -> list[str]:
 def _rich_file_block(
     file_info: FileInfo,
     callers: dict[tuple[str, str], list[str]],
-    concat_body: bool,
-    preserve_source: bool = False,
-    header_strip_pattern: str = r"^\s*#\s*=+\s*FILE:.*$",
 ) -> list[str]:
-    inline_full_body = not concat_body and file_info.inclusion_mode == "full"
+    inline_full_body = file_info.inclusion_mode == "full"
     header = [
         f"# FILE: {file_info.relative_path}",
         f"# MODULE: {file_info.module_path}",
@@ -481,6 +455,7 @@ def _rich_file_block(
     caller_lines = _caller_lines(file_info, callers)
     header.extend(_fact_lines("# CALLERS:", caller_lines))
     header.extend(_fact_lines("# SWALLOWED EXCEPTIONS", _function_fact_lines(file_info, "swallowed_handlers")))
+    header.extend(_fact_lines("# PRE-FLAGS", _function_fact_lines(file_info, "pre_flags")))
     if not inline_full_body:
         header.extend(_fact_lines("# RAISES", _function_fact_lines(file_info, "raises")))
         header.extend(_fact_lines("# HANDLERS", _function_fact_lines(file_info, "handlers")))
@@ -489,7 +464,7 @@ def _rich_file_block(
     header.extend(_fact_lines("# NONLOCALS", _function_fact_lines(file_info, "declared_nonlocals")))
     header.extend(_fact_lines("# OVERRIDES", _override_lines(file_info)))
     header.extend(_fact_lines("# FINDINGS", _finding_lines(file_info)))
-    body = _layout_body(file_info, concat_body, preserve_source, header_strip_pattern)
+    body = _layout_body(file_info)
     return header + [""] + body
 
 
@@ -565,49 +540,32 @@ def _fact_lines(title: str, lines: list[str]) -> list[str]:
     return [title, *lines]
 
 
-def _layout_body(
-    file_info: FileInfo,
-    concat_body: bool,
-    preserve_source: bool = False,
-    header_strip_pattern: str = r"^\s*#\s*=+\s*FILE:.*$",
-) -> list[str]:
-    if concat_body:
-        return _concat_source(file_info.cleaned_source) or [""]
+def _layout_body(file_info: FileInfo) -> list[str]:
     if file_info.inclusion_mode == "full":
-        return _annotated_source_lines(file_info, preserve_source, header_strip_pattern)
+        return _annotated_source_lines(file_info)
     if file_info.inclusion_mode == "summary":
         return _summary_lines(file_info)
     return _signature_lines(file_info)
 
 
-def _annotated_source_lines(
-    file_info: FileInfo,
-    preserve_source: bool = False,
-    header_strip_pattern: str = r"^\s*#\s*=+\s*FILE:.*$",
-) -> list[str]:
-    if preserve_source:
-        lines = file_info.source.splitlines() or [""]
-        line_map = {lineno: lineno - 1 for lineno in range(1, len(lines) + 1)}
-    else:
-        lines, line_map = clean_source_with_map(file_info.source, header_strip_pattern)
-        if not lines:
-            lines = [""]
+def _annotated_source_lines(file_info: FileInfo) -> list[str]:
+    lines = file_info.source.splitlines() or [""]
     before: dict[int, list[str]] = {}
     after: dict[int, list[str]] = {}
     for function in sorted(file_info.functions.values(), key=lambda item: item.lineno):
         if function.end_lineno - function.lineno + 1 < LONG_FUNCTION_LINES:
             continue
         start_lineno = function.decorator_lineno if function.decorator_lineno is not None else function.lineno
-        start = line_map.get(start_lineno)
-        end = line_map.get(function.end_lineno)
-        if start is None or start < 0 or start >= len(lines):
+        start = start_lineno - 1
+        end = function.end_lineno - 1
+        if start < 0 or start >= len(lines):
             continue
         indent = _leading_whitespace(lines[start])
         opening = f"{indent}# [distill] {function.module_path}:{function.qualified_name} L{function.lineno}-{function.end_lineno}"
         if function.unread_notes:
             opening += " | unread: " + "; ".join(function.unread_notes)
         before.setdefault(start, []).append(opening)
-        if end is not None and 0 <= end < len(lines) and function.signature_text:
+        if 0 <= end < len(lines) and function.signature_text:
             after.setdefault(end, []).append(
                 f"{indent}# [distill] end {function.qualified_name}: {function.signature_text}"
             )
@@ -623,18 +581,12 @@ def _leading_whitespace(line: str) -> str:
     return line[: len(line) - len(line.lstrip(" \t"))]
 
 
-def _subsystem(file_info: FileInfo, package_name: str) -> str:
-    base_module = file_info.module_path.split("@", 1)[0]
-    parts = [part for part in base_module.split(".") if part]
-    if not file_info.is_package and len(parts) > 1:
-        package_parts = parts[:-1]
-    elif file_info.is_package:
-        package_parts = parts
-    else:
-        package_parts = []
-    if not package_parts:
-        return package_name
-    return ".".join(package_parts[:2])
+def _boundary_summary_lines(result: AnalysisResult) -> list[str]:
+    grouped: dict[str, list[str]] = {}
+    for file_info in sorted(result.files.values(), key=lambda item: item.relative_path):
+        for category, lineno, label in file_info.boundaries:
+            grouped.setdefault(category, []).append(f"{file_info.relative_path} L{lineno} {label}")
+    return [f"- {category}: {', '.join(items)}" for category, items in sorted(grouped.items())]
 
 
 def _callers_by_function(result: AnalysisResult) -> dict[tuple[str, str], list[str]]:
@@ -711,10 +663,6 @@ def _short_doc(docstring: str, limit: int = 120, max_lines: int = 1) -> str:
     if len(text) <= limit:
         return text
     return text[: limit - 3].rstrip() + "..."
-
-
-def _concat_source(source: str) -> list[str]:
-    return [line.rstrip() for line in source.splitlines() if line.strip()]
 
 
 def _original_tokens(result: AnalysisResult) -> int:

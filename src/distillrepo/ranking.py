@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .graphs import resolve_entry_function
 from .models import Config, FileInfo, FunctionInfo
 
 
@@ -51,34 +52,8 @@ def assign_inclusion_modes(files: dict[str, FileInfo], ordered_modules: list[str
 
 
 def _mode_for_rank(index: int, file_info: FileInfo, config: Config) -> str:
-    if config.review_mode in {"concat", "plain_concat"}:
-        return "full"
-    if config.review_mode == "review":
-        if file_info.depth_from_entry < 0:
-            return "signature"
-        if index < 2 or (len(file_info.reached_by_roots) >= 2 and index < 3):
-            return "full"
-        if index < 5:
-            return "summary"
-        if index < 10:
-            return "signature"
-        return "excluded"
     if config.review_mode == "architecture":
         return "summary" if index < 5 else "signature"
-    if config.review_mode == "hotspots":
-        return "full" if _file_has_hotspot(file_info, config.complexity_hotspot_threshold) else "summary"
-    if config.review_mode == "entrypath":
-        if file_info.depth_from_entry < 0:
-            return "signature"
-        return "full" if file_info.depth_from_entry <= 1 else "summary"
-    if config.review_mode == "budgeted":
-        if file_info.depth_from_entry < 0:
-            return "excluded"
-        if index < 2:
-            return "summary"
-        if index < 6:
-            return "signature"
-        return "excluded"
     return "full"
 
 
@@ -109,17 +84,7 @@ def generate_observations(files: dict[str, FileInfo], cycles: list[list[str]], h
 
 
 def _entry_call_targets(files: dict[str, FileInfo], entry_module: str, entry_function: str | None) -> set[str]:
-    if not entry_function:
-        return set()
-    file_info = files.get(entry_module)
-    if file_info is None:
-        return set()
-    entry = file_info.functions.get(entry_function)
-    if entry is None:
-        for function in file_info.functions.values():
-            if function.name == entry_function:
-                entry = function
-                break
+    entry = resolve_entry_function(files, entry_module, entry_function)
     if entry is None:
         return set()
     return {resolved.target_module_path for resolved in entry.resolved_calls if resolved.target_module_path is not None}
@@ -149,7 +114,3 @@ def _is_parser_boilerplate(function: FunctionInfo) -> bool:
     raw_calls = " ".join(function.raw_calls).lower()
     parserish_markers = ("add_argument", "add_parser", "set_defaults", "argumentparser", "parse_args")
     return sum(marker in raw_calls for marker in parserish_markers) >= 2
-
-
-def _file_has_hotspot(file_info: FileInfo, threshold: int) -> bool:
-    return any(function.hotspot_score >= threshold for function in file_info.functions.values())
