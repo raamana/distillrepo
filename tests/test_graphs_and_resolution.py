@@ -173,7 +173,7 @@ class GraphTests(unittest.TestCase):
             ["- missing entry function: nope in pkg.cli"],
         )
 
-        # Truncation guard when call graph exceeds _MAX_CALL_GRAPH_LINES
+        # Full mode (max_depth=None) is uncapped; bounded mode (max_depth=4) truncates at _MAX_CALL_GRAPH_LINES
         big_calls = [
             ResolvedCall(f"ext.sink_{i}", None, None, "unresolved", 0.0)
             for i in range(_MAX_CALL_GRAPH_LINES + 50)
@@ -181,9 +181,12 @@ class GraphTests(unittest.TestCase):
         big_files = {
             "pkg.big": _file("pkg.big", functions=[_fn("pkg.big", "entry", calls=big_calls)]),
         }
-        big_lines = render_call_graph(big_files, "pkg.big", "entry", max_depth=None)
-        self.assertTrue(any("truncated" in line for line in big_lines))
-        self.assertLessEqual(len(big_lines), _MAX_CALL_GRAPH_LINES + 1)
+        uncapped_lines = render_call_graph(big_files, "pkg.big", "entry", max_depth=None)
+        self.assertGreater(len(uncapped_lines), _MAX_CALL_GRAPH_LINES)
+        self.assertFalse(any("truncated" in line for line in uncapped_lines))
+        capped_lines = render_call_graph(big_files, "pkg.big", "entry", max_depth=4)
+        self.assertTrue(any("truncated" in line for line in capped_lines))
+        self.assertLessEqual(len(capped_lines), _MAX_CALL_GRAPH_LINES + 1)
 
 
 class ResolutionAndAnalysisEdgeTests(unittest.TestCase):

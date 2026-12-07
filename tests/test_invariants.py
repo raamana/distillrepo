@@ -86,7 +86,7 @@ class DogfoodingAndAuditorTests(unittest.TestCase):
         self.assertNotIn("# SUBSYSTEM: distillrepo.src", rendered)
         # Inferred call graph is populated (not n/a) and boundaries are surfaced
         self.assertIn("distillrepo.cli:main", "\n".join(res.call_graph_lines))
-        self.assertIn("# Boundaries & Sinks [OBSERVED]", rendered)
+        self.assertIn("# Boundaries & Sinks [HEURISTIC]", rendered)
         self.assertIn("subprocess.run", rendered)
 
     def test_auditor_detects_tampered_source_spans_headers_secrets_and_preflags(self) -> None:
@@ -155,7 +155,7 @@ class DogfoodingAndAuditorTests(unittest.TestCase):
             # 6. Pre-flag line out of range + missing file in pre-flag
             bad_pf = bundle_text.replace(
                 "# Repo Map\n",
-                "# Static Pre-Flags [OBSERVED]\n- b.py:helper L999: fake flag\n- ghost.py:fn L1: missing\n\n# Repo Map\n",
+                "# Static Pre-Flags [STATIC]\n- b.py:helper L999: fake flag\n- ghost.py:fn L1: missing\n\n# Repo Map\n",
             )
             r_pf = audit_bundle(bad_pf, pkg)
             self.assertFalse(r_pf.ok)
@@ -366,8 +366,8 @@ class ReasoningUpgradesTests(unittest.TestCase):
             self.assertIn("- myapp.storage -> (leaf)", rendered)
             self.assertIn("- cycle: myapp.api -> myapp.core", rendered)
 
-            # 2. Observed Boundaries & Sinks + multi-hop Source-to-Sink Paths
-            self.assertIn("# Boundaries & Sinks [OBSERVED]", rendered)
+            # 2. Pattern-matched Boundaries & Sinks + multi-hop Source-to-Sink Paths
+            self.assertIn("# Boundaries & Sinks [HEURISTIC]", rendered)
             self.assertIn("- entry:", rendered)
             self.assertIn("@app.route", rendered)
             self.assertIn("- env:", rendered)
@@ -383,7 +383,7 @@ class ReasoningUpgradesTests(unittest.TestCase):
             self.assertIn("yaml.load", rendered)
             self.assertIn("- file-write:", rendered)
             self.assertIn("write_text", rendered)
-            self.assertIn("# Source-to-Sink Paths [OBSERVED]", rendered)
+            self.assertIn("# Source-to-Sink Paths [HEURISTIC]", rendered)
             self.assertIn("api/routes.py:handle -> core/engine.py:run_job -> storage/db.py:save_record", rendered)
 
             # 3. Inferred multi-root Call Forest (no single entry_point_function given!)
@@ -393,11 +393,11 @@ class ReasoningUpgradesTests(unittest.TestCase):
             self.assertIn("myapp.storage.db:save_record", call_graph)
 
             # 4. Deterministic Static Pre-Flags
-            self.assertIn("# Static Pre-Flags [OBSERVED]", rendered)
+            self.assertIn("# Static Pre-Flags [STATIC]", rendered)
             self.assertIn("mutable default argument ([])", rendered)
             self.assertIn("late-binding closure over loop variable 'idx'", rendered)
-            self.assertIn("unexpected keyword 'bad_kw'", rendered)
-            self.assertIn("too many positional args (3 > 2)", rendered)
+            self.assertIn("unexpected keyword 'bad_kw' [heuristic resolution]", rendered)
+            self.assertIn("too many positional args (3 > 2) [heuristic resolution]", rendered)
             # Only the unbound lambda (not lambda idx=idx: idx) is flagged
             engine_flags = res.files["myapp.core.engine"].functions["run_job"].pre_flags
             closure_flags = [f for f in engine_flags if "late-binding closure" in f]

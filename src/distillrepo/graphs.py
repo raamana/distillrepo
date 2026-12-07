@@ -346,13 +346,14 @@ def render_call_forest(
         return []
     expanded: set[tuple[str, str]] = set()
     lines: list[str] = []
+    line_limit = None if max_depth is None else _MAX_CALL_GRAPH_LINES
     for mod, qname in entries:
         if (mod, qname) in expanded:
             continue
         if lines:
             lines.append("")
         lines.extend(render_call_graph(files, mod, qname, max_depth, expanded=expanded))
-        if len(lines) >= _MAX_CALL_GRAPH_LINES:
+        if line_limit is not None and len(lines) >= line_limit:
             break
     return lines
 
@@ -372,6 +373,7 @@ def render_call_graph(
 
     lines: list[str] = []
     seen_expanded = expanded if expanded is not None else set()
+    line_limit = None if max_depth is None else _MAX_CALL_GRAPH_LINES
     truncated = False
 
     def walk(
@@ -381,7 +383,7 @@ def render_call_graph(
         path_set: set[tuple[str, str]],
     ) -> None:
         nonlocal truncated
-        if len(lines) >= _MAX_CALL_GRAPH_LINES:
+        if line_limit is not None and len(lines) >= line_limit:
             truncated = True
             return
         node_key = (module_path, qualified_name)
@@ -404,7 +406,7 @@ def render_call_graph(
         next_path_set.add(node_key)
         child_prefix = "  " * (depth + 1)
         for resolved in function.resolved_calls:
-            if len(lines) >= _MAX_CALL_GRAPH_LINES:
+            if line_limit is not None and len(lines) >= line_limit:
                 truncated = True
                 return
             if resolved.target_module_path and resolved.target_module_path in files and resolved.target_qualified_name:
@@ -419,7 +421,7 @@ def render_call_graph(
 
     walk(entry.module_path, entry.qualified_name, 0, set())
     if truncated:
-        lines.append(f"- ... call graph truncated at {_MAX_CALL_GRAPH_LINES} lines")
+        lines.append(f"- ... call graph truncated at {line_limit} lines")
     return lines
 
 

@@ -877,7 +877,7 @@ def assign_arity_flags(files: dict[str, FileInfo]) -> None:
                         continue
                 reason = _check_call_arity(site, spec)
                 if reason is not None:
-                    note = f"L{site.lineno}: call {site.raw_name} -> {target_qname}: {reason}"
+                    note = f"L{site.lineno}: call {site.raw_name} -> {target_qname}: {reason} [heuristic resolution]"
                     if note not in function.pre_flags:
                         function.pre_flags.append(note)
 

@@ -536,6 +536,8 @@ class InProcessCliTests(unittest.TestCase):
 
             subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
             subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            # Add an untracked .py file to verify the CLI surfaces a clear notice in Git mode
+            (repo / "untracked_wip.py").write_text("def wip():\n    return 0\n", encoding="utf-8")
 
             out_file = Path(tmp) / "bulk.txt"
             # Inside a Git repo with tracked files, Git mode activates automatically (no --git needed)
@@ -545,6 +547,7 @@ class InProcessCliTests(unittest.TestCase):
             )
             self.assertEqual(code, 0, stderr)
             self.assertIn("Source selection: git tracked files", stdout)
+            self.assertIn("Note: 1 untracked .py file not bundled", stdout)
             self.assertIn("Audit: OK", stdout)
 
             # --no-git overrides auto-Git and analyzes Python files only

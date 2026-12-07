@@ -279,7 +279,7 @@ def _verify_pre_flags(lines: list[str], repo_root: Path, issues: list[str]) -> s
     """Verify that every pre-flag references a real file and valid line number on disk."""
     reported_syntax_errors: set[str] = set()
     try:
-        start = lines.index("# Static Pre-Flags [OBSERVED]") + 1
+        start = lines.index("# Static Pre-Flags [STATIC]") + 1
     except ValueError:
         return reported_syntax_errors
     line_counts: dict[str, int] = {}

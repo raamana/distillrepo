@@ -120,14 +120,14 @@ def _render_review_layout(
     pre_flags = _pre_flag_summary_lines(result)
     if pre_flags:
         lines.append("")
-        lines.extend(_section("Static Pre-Flags [OBSERVED]", pre_flags))
+        lines.extend(_section("Static Pre-Flags [STATIC]", pre_flags))
     boundary_lines = _boundary_summary_lines(result)
     if boundary_lines:
         lines.append("")
-        lines.extend(_section("Boundaries & Sinks [OBSERVED]", boundary_lines))
+        lines.extend(_section("Boundaries & Sinks [HEURISTIC]", boundary_lines))
     if result.source_to_sink_lines:
         lines.append("")
-        lines.extend(_section("Source-to-Sink Paths [OBSERVED]", result.source_to_sink_lines))
+        lines.extend(_section("Source-to-Sink Paths [HEURISTIC]", result.source_to_sink_lines))
     lines.append("")
     lines.extend(_section("Repo Map", full_map_lines))
     if result.subsystem_dep_lines:
@@ -173,8 +173,9 @@ def _layout_header(result: AnalysisResult) -> list[str]:
             f" | Entry: {_entrypoint_label(result)}"
             f" | Files: {len(result.files)}"
         ),
-        "# OBSERVED: paths, spans, signatures, imports, cycles, swallowed exception handlers.",
-        "# HEURISTIC: reference counts, callers, hotspots, overrides, unread parameters, root reachability.",
+        "# OBSERVED: paths, spans, signatures, imports, cycles, subsystem deps, swallowed exception handlers.",
+        "# STATIC: SyntaxErrors, AST pre-flags (arity items marked [heuristic resolution]), Ruff/typecheck findings.",
+        "# HEURISTIC: reference counts, callers, call graph, boundaries/sinks, source-to-sink paths, hotspots, overrides, unread parameters, root reachability.",
         "# Not reached from roots is not dead code. Dynamic imports, lazy exports, and plugins may be missing.",
         f"# Source selection: {result.source_selection}",
         (

@@ -31,9 +31,9 @@ Instead of a raw file dump, every bundle is shaped for U-shaped attention:
 [ BEGINNING — High-Attention Zone ]
   # Distillrepo Review Bundle        (mode, analyzers, observed vs heuristic trust boundary)
   # Start Here                       (entry point, highest fan-in module, Hotspots, Cycles)
-  # Static Pre-Flags [OBSERVED]      (SyntaxErrors, call arity bugs, async blocking calls, mutable defaults, loop closures)
-  # Boundaries & Sinks [OBSERVED]    (entry, env, exec, http, db, deserialize, file-write)
-  # Source-to-Sink Paths [OBSERVED]  (deterministic call-graph chains from entry/env -> sensitive sinks)
+  # Static Pre-Flags [STATIC]        (SyntaxErrors, mutable defaults, loop closures, async blocking calls; arity checks marked [heuristic resolution])
+  # Boundaries & Sinks [HEURISTIC]   (pattern-matched entry, env, exec, http, db, deserialize, file-write sites)
+  # Source-to-Sink Paths [HEURISTIC] (call-graph BFS chains from entry/env -> sensitive sink patterns)
   # Repo Map                         (every class/function with disk-verified Lstart-end, refs, signatures)
   # Subsystem Dependencies [OBSERVED](inter-subsystem edges + subsystem cycles)
   # Import Dependency Tree           (static module import graph)
@@ -60,12 +60,12 @@ Instead of a raw file dump, every bundle is shaped for U-shaped attention:
 Every run executes built-in AST + graph analysis **and automatically runs fast external analyzers when installed** (no opt-in flags to remember; gracefully skipped if not installed):
 
 - **Compile / `SyntaxError` checks:** Broken Python files are surfaced at the top of `# Static Pre-Flags` and in CLI stdout — never silently ignored.
-- **Built-in AST bug pre-flags (`# Static Pre-Flags [OBSERVED]`):**
-  - In-repo call-site argument & keyword mismatches (e.g., passing an unexpected keyword or wrong arg count — caught real runtime `TypeError`s in Google's `adk-python` and `auto-sklearn`).
+- **Built-in AST bug pre-flags (`# Static Pre-Flags [STATIC]`):**
+  - In-repo call-site argument & keyword mismatches (tagged `[heuristic resolution]`; caught real runtime `TypeError`s in Google's `adk-python` and `auto-sklearn`).
   - Blocking calls inside `async def` (`time.sleep`, `requests.*`, `subprocess.run`, `urllib.request.urlopen`, `os.system`).
   - Mutable default arguments (`def f(x=[]):`) and late-binding loop closures (`lambda: i` inside `for i in ...`).
 - **Per-file bug signals:** Swallowed exceptions (`bare except`, `except ...: pass`), unread parameters on long functions, method overrides, and cross-file callers.
-- **Architectural & security structure:** Import cycles, subsystem dependency cycles, `# Boundaries & Sinks`, and multi-hop `# Source-to-Sink Paths [OBSERVED]` traced over the call graph.
+- **Architectural & security structure:** Import cycles, subsystem dependency cycles, `# Boundaries & Sinks [HEURISTIC]`, and multi-hop `# Source-to-Sink Paths [HEURISTIC]` traced over the call graph.
 - **Automatic external analyzers (when installed in `PATH`):**
   - **Ruff** (`F, B, PLE, S, BLE, selected TRY, ASYNC` — Flake8, Bugbear, Pylint errors in Rust, Bandit security, blind-except, async rules). Disable with `--no-ruff`.
   - **Type checker** (auto-detects `ty` → `pyrefly` → `basedpyright` → `pyright`). Disable with `--no-typecheck`.
@@ -159,8 +159,9 @@ Verified across **45 diverse open-source Python repositories (89 runs)** passing
 
 ## Trust Boundaries
 
-- **`[OBSERVED]` / `[STATIC]`:** File paths, line spans, signatures, imports, cycles, boundaries, source-to-sink paths, swallowed exceptions, pre-flags, and Ruff/type-checker diagnostics.
-- **`[HEURISTIC]`:** Hotspot scores, cross-file name-based reference counts, inferred call-graph roots, root reachability ("not reached" is not dead code), and Vulture unused candidates. Dynamic imports, lazy exports, and runtime plugin registries may not appear statically.
+- **`[OBSERVED]`:** File paths, line spans, signatures, static imports, import cycles, subsystem dependencies/cycles, and swallowed exception handlers.
+- **`[STATIC]`:** `SyntaxError`s, local AST pre-flags (mutable defaults, late-binding loop closures, blocking calls in `async def`), and Ruff / type-checker findings. (Call-site arity flags depend on static call resolution and are marked `[heuristic resolution]`.)
+- **`[HEURISTIC]`:** Reference counts, callers, call graph, pattern-matched `# Boundaries & Sinks`, `# Source-to-Sink Paths`, hotspot scores, overrides, unread parameters, root reachability ("not reached" is not dead code), and Vulture unused candidates. Dynamic imports, lazy exports, and runtime plugin registries may not appear statically.
 
 ---
 

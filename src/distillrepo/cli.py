@@ -25,7 +25,7 @@ except ImportError:  # pragma: no cover
 from . import __version__
 from .api import write_outputs
 from .audit import audit_bundle
-from .discovery import exclude_path_prefixes
+from .discovery import exclude_path_prefixes, looks_like_generated_bundle, looks_like_test
 from .models import AnalysisResult, Config
 
 
@@ -310,6 +310,44 @@ def _has_git_tracked_files(path: Path) -> bool:
         return listed.returncode == 0 and bool(listed.stdout.strip())
     except (FileNotFoundError, OSError, ValueError, subprocess.TimeoutExpired):
         return False
+
+
+def _untracked_python_files(path: Path, include_tests: bool = False) -> list[str]:
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if top.returncode != 0:
+            return []
+        git_root = Path(top.stdout.strip()).resolve()
+        rel = path.resolve().relative_to(git_root)
+        pathspec = "." if rel == Path(".") else rel.as_posix()
+        listed = subprocess.run(
+            ["git", "-C", str(git_root), "ls-files", "--others", "--exclude-standard", "--", pathspec],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if listed.returncode != 0:
+            return []
+        untracked: list[str] = []
+        for item in listed.stdout.splitlines():
+            p = Path(item)
+            if p.suffix.lower() != ".py":
+                continue
+            if looks_like_generated_bundle(p):
+                continue
+            if not include_tests and looks_like_test(p):
+                continue
+            untracked.append(item)
+        return untracked
+    except (FileNotFoundError, OSError, ValueError, subprocess.TimeoutExpired):
+        return []
 
 
 def _find_project_root(path: Path) -> Path | None:
@@ -621,6 +659,11 @@ def _print_summary(result: AnalysisResult, bundle_path: Path) -> None:
         if compression:
             print(f"Compression: {compression:.1f}x")
     _print_token_breakdown(result)
+    if result.config.include_git_tracked:
+        untracked_py = _untracked_python_files(result.config.package_root, include_tests=result.config.include_tests)
+        if untracked_py:
+            noun = "file" if len(untracked_py) == 1 else "files"
+            print(f"Note: {len(untracked_py)} untracked .py {noun} not bundled (git add them or pass --no-git).")
     if result.semantic_note.startswith("Type checker not installed"):
         print("Tip: install 'ty' (pip install ty) for automatic static type checking.")
     print("")
