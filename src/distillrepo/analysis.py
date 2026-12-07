@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import ast
 import importlib.util
-import re
 import tokenize
+import warnings
 from pathlib import Path
 
-from .models import CallSite, Config, FileInfo, FunctionInfo
+from .models import CallSite, Config, FileInfo, FunctionInfo, ParamSpec
 
 
 def analyze_files(paths: list[Path], config: Config) -> dict[str, FileInfo]:
@@ -49,7 +49,6 @@ def _read_python_source(path: Path) -> tuple[str, str | None]:
 
 def _analyze_file(path: Path, config: Config) -> FileInfo:
     source, read_error = _read_python_source(path)
-    cleaned_source = clean_source(source, config.header_strip_pattern)
     resolved_path = path.resolve()
     root = config.package_root.resolve()
     try:
@@ -62,7 +61,6 @@ def _analyze_file(path: Path, config: Config) -> FileInfo:
         relative_path=rel.as_posix(),
         module_path=module_path,
         source=source,
-        cleaned_source=cleaned_source,
         lines=len(source.splitlines()),
         sloc=count_sloc(source),
         module_docstring=None,
@@ -74,19 +72,22 @@ def _analyze_file(path: Path, config: Config) -> FileInfo:
         return file_info
 
     try:
-        tree = ast.parse(source, filename=str(path))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source, filename=str(path))
     except SyntaxError as error:
         file_info.parse_error = str(error)
-        file_info.estimated_tokens = estimate_tokens(cleaned_source)
+        file_info.estimated_tokens = estimate_tokens(source)
         file_info.maintainability_index = 0.0
         return file_info
 
     file_info.module_docstring = ast.get_docstring(tree)
     file_info.referenced_names = referenced_names(tree)
+    file_info.boundaries = _collect_boundaries(tree)
     visitor = ModuleAnalyzer(file_info)
     visitor.visit(tree)
     compute_basic_metrics(file_info)
-    file_info.estimated_tokens = estimate_tokens(cleaned_source)
+    file_info.estimated_tokens = estimate_tokens(source)
     return file_info
 
 
@@ -148,6 +149,7 @@ class ModuleAnalyzer(ast.NodeVisitor):
         class_name = ".".join(self.class_stack) if self.class_stack else None
         qualified_name = f"{class_name}.{node.name}" if class_name else node.name
         decorator_lineno = min((d.lineno for d in node.decorator_list), default=node.lineno)
+        decorators = [safe_unparse(item) for item in node.decorator_list]
         function = FunctionInfo(
             name=node.name,
             qualified_name=qualified_name,
@@ -159,9 +161,10 @@ class ModuleAnalyzer(ast.NodeVisitor):
             class_name=class_name,
             docstring=ast.get_docstring(node),
             decorator_lineno=decorator_lineno,
-            decorators=[safe_unparse(item) for item in node.decorator_list],
+            decorators=decorators,
             is_async=isinstance(node, ast.AsyncFunctionDef),
             signature_text=render_signature(node, class_name),
+            param_spec=_build_param_spec(node, class_name is not None, decorators),
         )
         collector = FunctionCallCollector(self.source_lines)
         for child in node.body:
@@ -199,6 +202,10 @@ class FunctionCallCollector(ast.NodeVisitor):
             target_col_offset = max(0, end_char - len(expr.attr))
         else:
             target_col_offset = self._byte_col_to_char_col(target_lineno, raw_col)
+        has_starargs = any(isinstance(arg, ast.Starred) for arg in node.args)
+        num_pos_args = sum(1 for arg in node.args if not isinstance(arg, ast.Starred))
+        keyword_names = tuple(kw.arg for kw in node.keywords if kw.arg is not None)
+        has_kwargs = any(kw.arg is None for kw in node.keywords)
         self.calls.append(
             CallSite(
                 raw_name=call_name(expr),
@@ -206,6 +213,10 @@ class FunctionCallCollector(ast.NodeVisitor):
                 col_offset=getattr(expr, "col_offset", node.col_offset),
                 target_lineno=target_lineno,
                 target_col_offset=target_col_offset,
+                num_pos_args=num_pos_args,
+                has_starargs=has_starargs,
+                keyword_names=keyword_names,
+                has_kwargs=has_kwargs,
             )
         )
         self.generic_visit(node)
@@ -247,43 +258,6 @@ def _relative_to(path: Path, root: Path) -> Path | None:
         return path.relative_to(root)
     except ValueError:
         return None
-
-
-def clean_source(source: str, header_pattern: str) -> str:
-    lines, _ = clean_source_with_map(source, header_pattern)
-    return "\n".join(lines) + ("\n" if lines else "")
-
-
-def clean_source_with_map(
-    source: str, header_pattern: str, max_blank_run: int = 2
-) -> tuple[list[str], dict[int, int]]:
-    pattern = re.compile(header_pattern)
-    raw_lines = source.splitlines()
-    index = 0
-    while index < len(raw_lines) and pattern.match(raw_lines[index]):
-        index += 1
-    while index < len(raw_lines) and not raw_lines[index].strip():
-        index += 1
-    normalized: list[str] = []
-    line_map: dict[int, int] = {}
-    blank_run = 0
-    for offset in range(index, len(raw_lines)):
-        orig_lineno = offset + 1
-        stripped_line = raw_lines[offset].rstrip()
-        if stripped_line:
-            line_map[orig_lineno] = len(normalized)
-            normalized.append(stripped_line)
-            blank_run = 0
-            continue
-        blank_run += 1
-        if blank_run <= max_blank_run:
-            line_map[orig_lineno] = len(normalized)
-            normalized.append("")
-    while normalized and not normalized[-1]:
-        removed_index = len(normalized) - 1
-        normalized.pop()
-        line_map = {k: v for k, v in line_map.items() if v != removed_index}
-    return normalized, line_map
 
 
 def normalize_source_whitespace(lines: list[str], max_blank_run: int = 2) -> str:
@@ -507,6 +481,11 @@ def _attach_function_facts(function: FunctionInfo, node: ast.FunctionDef | ast.A
     function.raises = collector.raises
     function.handlers = collector.handlers
     function.swallowed_handlers = collector.swallowed_handlers
+    function.pre_flags = [
+        *_mutable_default_flags(node),
+        *_loop_closure_flags(node),
+        *_async_blocking_flags(function),
+    ]
     function.declared_globals = collector.declared_globals
     function.declared_nonlocals = collector.declared_nonlocals
     if (function.end_lineno - function.lineno + 1) >= LONG_FUNCTION_LINES:
@@ -669,3 +648,255 @@ def _assigned_in_statements(statements: list[ast.stmt]) -> set[str]:
             if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
                 names.add(child.id)
     return names
+
+
+def _build_param_spec(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    is_method: bool,
+    decorators: list[str],
+) -> ParamSpec:
+    simple_decs = {dec.split("(", 1)[0].split(".")[-1] for dec in decorators}
+    is_staticmethod = "staticmethod" in simple_decs
+    is_classmethod = "classmethod" in simple_decs
+    is_property = bool(simple_decs & {"property", "cached_property"})
+    all_pos = [*node.args.posonlyargs, *node.args.args]
+    if is_method and not is_staticmethod and all_pos:
+        all_pos = all_pos[1:]
+    num_pos = len(all_pos)
+    num_defaults = min(len(node.args.defaults), num_pos)
+    min_pos = num_pos - num_defaults
+    max_pos = None if node.args.vararg is not None else num_pos
+    kwonly_names = frozenset(arg.arg for arg in node.args.kwonlyargs)
+    required_kwonly = frozenset(
+        arg.arg for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults) if default is None
+    )
+    return ParamSpec(
+        min_pos=min_pos,
+        max_pos=max_pos,
+        pos_names=tuple(arg.arg for arg in all_pos),
+        kwonly_names=kwonly_names,
+        required_kwonly=required_kwonly,
+        has_kwarg=node.args.kwarg is not None,
+        is_method=is_method,
+        is_staticmethod=is_staticmethod,
+        is_classmethod=is_classmethod,
+        is_property=is_property,
+    )
+
+
+_ASYNC_BLOCKING_CALLS = frozenset(
+    {
+        "time.sleep",
+        "subprocess.run",
+        "subprocess.call",
+        "subprocess.check_call",
+        "subprocess.check_output",
+        "urllib.request.urlopen",
+        "os.system",
+        "os.popen",
+    }
+)
+
+
+def _async_blocking_flags(function: FunctionInfo) -> list[str]:
+    if not function.is_async:
+        return []
+    flags: list[str] = []
+    seen: set[tuple[int, str]] = set()
+    for site in function.call_sites:
+        name = site.raw_name
+        if name in _ASYNC_BLOCKING_CALLS or name.startswith("requests."):
+            key = (site.lineno, name)
+            if key not in seen:
+                seen.add(key)
+                flags.append(f"L{site.lineno}: blocking call '{name}' inside async def")
+    return flags
+
+
+def _mutable_default_flags(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+    flags: list[str] = []
+    defaults = [*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]
+    for default in defaults:
+        if isinstance(default, (ast.List, ast.Dict, ast.Set)):
+            flags.append(f"L{node.lineno}: mutable default argument ({safe_unparse(default)})")
+        elif (
+            isinstance(default, ast.Call)
+            and isinstance(default.func, ast.Name)
+            and default.func.id in {"list", "dict", "set"}
+            and not default.args
+            and not default.keywords
+        ):
+            flags.append(f"L{node.lineno}: mutable default argument ({default.func.id}())")
+    return flags
+
+
+def _loop_closure_flags(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+    flags: list[str] = []
+    seen: set[tuple[int, str]] = set()
+
+    def walk(stmts: list[ast.stmt], loop_vars: set[str]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if loop_vars:
+                    _check_closure_capture(stmt, loop_vars, seen, flags)
+                continue
+            if isinstance(stmt, ast.ClassDef):
+                continue
+            if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                target_vars = {
+                    child.id
+                    for child in ast.walk(stmt.target)
+                    if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
+                }
+                walk(stmt.body, loop_vars | target_vars)
+                walk(stmt.orelse, loop_vars)
+                continue
+            if loop_vars:
+                for child in ast.walk(stmt):
+                    if isinstance(child, ast.Lambda):
+                        _check_closure_capture(child, loop_vars, seen, flags)
+            for child in ast.iter_child_nodes(stmt):
+                if isinstance(child, ast.stmt):
+                    walk([child], loop_vars)
+
+    walk(node.body, set())
+    return flags
+
+
+def _check_closure_capture(
+    closure: ast.Lambda | ast.FunctionDef | ast.AsyncFunctionDef,
+    loop_vars: set[str],
+    seen: set[tuple[int, str]],
+    flags: list[str],
+) -> None:
+    bound = {arg.arg for arg in [*closure.args.posonlyargs, *closure.args.args, *closure.args.kwonlyargs]}
+    if closure.args.vararg is not None:
+        bound.add(closure.args.vararg.arg)
+    if closure.args.kwarg is not None:
+        bound.add(closure.args.kwarg.arg)
+    body_nodes = [closure.body] if isinstance(closure, ast.Lambda) else closure.body
+    loaded = _loaded_names(body_nodes) if isinstance(body_nodes, list) else _loaded_in(body_nodes)
+    for var in sorted((loaded & loop_vars) - bound):
+        key = (closure.lineno, var)
+        if key not in seen:
+            seen.add(key)
+            flags.append(f"L{closure.lineno}: late-binding closure over loop variable '{var}'")
+
+
+_ROUTE_DECORATORS = frozenset({"route", "get", "post", "put", "delete", "patch", "websocket", "api_view"})
+_EXEC_CALLS = frozenset({"eval", "exec", "compile"})
+_FILE_WRITE_ATTRS = frozenset({"write_text", "write_bytes", "unlink", "rmdir"})
+
+
+def _collect_boundaries(tree: ast.AST) -> list[tuple[str, int, str]]:
+    found: list[tuple[str, int, str]] = []
+    seen: set[tuple[str, int, str]] = set()
+
+    def record(category: str, lineno: int, label: str) -> None:
+        item = (category, lineno, label)
+        if item not in seen:
+            seen.add(item)
+            found.append(item)
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                dec_name = call_name(dec.func) if isinstance(dec, ast.Call) else call_name(dec)
+                tail = dec_name.rsplit(".", 1)[-1]
+                if tail in _ROUTE_DECORATORS or dec_name in {"click.command", "click.group"}:
+                    record("entry", dec.lineno, f"@{dec_name}")
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            full = call_name(node)
+            if full == "os.environ":
+                record("env", node.lineno, full)
+        elif isinstance(node, ast.Call):
+            name = call_name(node.func)
+            tail = name.rsplit(".", 1)[-1]
+            if name in _EXEC_CALLS or name.startswith("subprocess.") or name in {"os.system", "os.popen"}:
+                record("exec", node.lineno, name)
+            elif name == "os.getenv":
+                record("env", node.lineno, name)
+            elif name in {"argparse.ArgumentParser", "ArgumentParser", "typer.Typer"}:
+                record("entry", node.lineno, name)
+            elif name.startswith(("requests.", "httpx.", "urllib.request.")) or name == "aiohttp.ClientSession":
+                record("http", node.lineno, name)
+            elif name in {"sqlite3.connect", "create_engine", "psycopg.connect", "psycopg2.connect", "pymysql.connect"} or (
+                tail == "execute" and any(part in name.lower() for part in ("cursor", "conn", "session", "db", "sql"))
+            ):
+                record("db", node.lineno, name)
+            elif name in {"pickle.load", "pickle.loads", "yaml.load", "yaml.unsafe_load", "marshal.load", "marshal.loads"}:
+                record("deserialize", node.lineno, name)
+            elif tail in _FILE_WRITE_ATTRS or name in {"shutil.rmtree", "os.remove", "os.unlink"}:
+                record("file-write", node.lineno, name)
+    found.sort(key=lambda item: (item[0], item[1], item[2]))
+    return found
+
+
+_PASSTHROUGH_DECORATORS = frozenset(
+    {"staticmethod", "classmethod", "abstractmethod", "final", "override", "lru_cache", "cache"}
+)
+
+
+def assign_arity_flags(files: dict[str, FileInfo]) -> None:
+    """Flag deterministic argument/keyword mismatches for high-confidence resolved calls."""
+    high_conf_kinds = {"jedi", "self-method", "same-module", "import-binding"}
+    for file_info in files.values():
+        for function in file_info.functions.values():
+            by_raw: dict[str, list[tuple[str, str]]] = {}
+            for rc in function.resolved_calls:
+                if rc.resolution_kind not in high_conf_kinds:
+                    continue
+                if rc.target_module_path and rc.target_qualified_name:
+                    by_raw.setdefault(rc.source_raw_name, []).append((rc.target_module_path, rc.target_qualified_name))
+            for site in function.call_sites:
+                if site.has_starargs or site.has_kwargs:
+                    continue
+                targets = by_raw.get(site.raw_name)
+                if not targets or len(targets) != 1:
+                    continue
+                target_mod, target_qname = targets[0]
+                target_file = files.get(target_mod)
+                if target_file is None:
+                    continue
+                target_fn = target_file.functions.get(target_qname)
+                if target_fn is None or target_fn.param_spec is None:
+                    continue
+                spec = target_fn.param_spec
+                if spec.is_property:
+                    continue
+                # Skip targets with signature-mutating decorators (e.g., @click.group, @test)
+                dec_tails = {dec.split("(", 1)[0].split(".")[-1] for dec in target_fn.decorators}
+                if dec_tails - _PASSTHROUGH_DECORATORS:
+                    continue
+                # Skip explicit unbound Class.method(self, ...) or mod.Class.__init__(self, ...) calls
+                if spec.is_method and not spec.is_staticmethod and not spec.is_classmethod:
+                    if site.raw_name.endswith(".__init__"):
+                        continue
+                    parts = site.raw_name.split(".")
+                    if len(parts) >= 2 and any(part[:1].isupper() for part in parts[:-1]):
+                        continue
+                reason = _check_call_arity(site, spec)
+                if reason is not None:
+                    note = f"L{site.lineno}: call {site.raw_name} -> {target_qname}: {reason}"
+                    if note not in function.pre_flags:
+                        function.pre_flags.append(note)
+
+
+def _check_call_arity(site: CallSite, spec: ParamSpec) -> str | None:
+    if spec.max_pos is not None and site.num_pos_args > spec.max_pos:
+        return f"too many positional args ({site.num_pos_args} > {spec.max_pos})"
+    pos_provided = set(spec.pos_names[: site.num_pos_args])
+    valid_kw = set(spec.pos_names) | set(spec.kwonly_names)
+    for kw in site.keyword_names:
+        if kw in pos_provided:
+            return f"duplicate argument '{kw}'"
+        if not spec.has_kwarg and kw not in valid_kw:
+            return f"unexpected keyword '{kw}'"
+    missing_kwonly = sorted(spec.required_kwonly - set(site.keyword_names))
+    if missing_kwonly:
+        return f"missing required keyword-only arg(s): {', '.join(missing_kwonly)}"
+    required_pos = set(spec.pos_names[: spec.min_pos])
+    missing_pos = sorted(required_pos - pos_provided - set(site.keyword_names))
+    if missing_pos:
+        return f"missing required arg(s): {', '.join(missing_pos)}"
+    return None

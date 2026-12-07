@@ -125,12 +125,10 @@ def _resolve_heuristic(
     if "." in raw_name:
         left, right = raw_name.split(".", 1)
         bound = file_info.import_bindings.get(left)
-        if bound:
-            target_module = _closest_module(files, bound)
-            if target_module:
-                resolved_qname = _find_target_qualified_name(files, target_module, right)
-                if resolved_qname is not None:
-                    return ResolvedCall(raw_name, target_module, resolved_qname, "import-binding", 0.72)
+        if bound and bound in files:
+            resolved_qname = _find_target_qualified_name(files, bound, right)
+            if resolved_qname is not None:
+                return ResolvedCall(raw_name, bound, resolved_qname, "import-binding", 0.72)
 
     bound = file_info.import_bindings.get(raw_name)
     if bound:

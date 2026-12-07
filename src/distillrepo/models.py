@@ -12,6 +12,24 @@ class CallSite:
     col_offset: int
     target_lineno: int | None = None
     target_col_offset: int | None = None
+    num_pos_args: int = 0
+    has_starargs: bool = False
+    keyword_names: tuple[str, ...] = ()
+    has_kwargs: bool = False
+
+
+@dataclass(slots=True)
+class ParamSpec:
+    min_pos: int
+    max_pos: int | None
+    pos_names: tuple[str, ...]
+    kwonly_names: frozenset[str]
+    required_kwonly: frozenset[str]
+    has_kwarg: bool
+    is_method: bool = False
+    is_staticmethod: bool = False
+    is_classmethod: bool = False
+    is_property: bool = False
 
 
 @dataclass(slots=True)
@@ -43,9 +61,11 @@ class FunctionInfo:
     cyclomatic_complexity: int = 1
     hotspot_score: float = 0.0
     signature_text: str | None = None
+    param_spec: ParamSpec | None = None
     raises: list[str] = field(default_factory=list)
     handlers: list[str] = field(default_factory=list)
     swallowed_handlers: list[str] = field(default_factory=list)
+    pre_flags: list[str] = field(default_factory=list)
     declared_globals: list[str] = field(default_factory=list)
     declared_nonlocals: list[str] = field(default_factory=list)
     unread_notes: list[str] = field(default_factory=list)
@@ -85,7 +105,6 @@ class FileInfo:
     relative_path: str
     module_path: str
     source: str
-    cleaned_source: str
     lines: int
     sloc: int
     module_docstring: str | None
@@ -110,6 +129,7 @@ class FileInfo:
     class_spans: dict[str, tuple[int, int]] = field(default_factory=dict)
     class_ref_counts: dict[str, int] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
+    boundaries: list[tuple[str, int, str]] = field(default_factory=list)
     is_package: bool = False
 
 
@@ -130,8 +150,7 @@ class Config:
     entry_point_function: str | None
     module_root: Path | None = None
     output_path: Path | None = None
-    write_ir: bool = True
-    review_mode: str = "review"
+    review_mode: str = "full"
     call_graph_depth: int = 4
     complexity_hotspot_threshold: int = 10
     use_jedi: bool = True
@@ -162,10 +181,9 @@ class Config:
     max_files: int | None = None
     include_unreachable: bool = True
     output_format: str = "py"
-    header_strip_pattern: str = r"^\s*#\s*=+\s*FILE:.*$"
     analysis_kind: str = "application"
-    use_ruff: bool = False
-    use_pyright: bool = False
+    use_ruff: bool = True
+    use_pyright: bool = True
 
 
 @dataclass(slots=True)
@@ -194,10 +212,10 @@ class AnalysisResult:
     source_selection: str = "python discovery"
     supplemental_files: list[SupplementalFile] = field(default_factory=list)
     supplemental_skipped: list[str] = field(default_factory=list)
+    subsystem_dep_lines: list[str] = field(default_factory=list)
+    source_to_sink_lines: list[str] = field(default_factory=list)
 
 
 class WriteOutputs(TypedDict):
     result: AnalysisResult
     bundle_path: Path
-    ir_dir: Path | None
-    artifacts: dict[str, Path]
